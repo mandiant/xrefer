@@ -1,0 +1,1105 @@
+"""Generic backend implementation for XRefer driven by an external CLI / stdio JSONL tool.
+
+Executable discovery:
+    Resolved from ``--backend-bin`` (CLI) or environment variables
+    ``XREFER_GENERIC_BIN`` / ``XREFER_BACKEND_BIN``. Optional daemon arguments
+    default to ``--serve`` and can be overridden via ``XREFER_GENERIC_ARGS``.
+
+Stdio JSONL protocol (``<bin> --serve <binary>``):
+    Each newline-delimited JSON request receives one newline-delimited JSON
+    response with ``"ok": true`` on success:
+
+    - ``{"cmd": "info"}`` -> ``format``, ``arch``/``arch_name``, ``bits``,
+      ``image_base``, ``file_size``, ``sections`` (``name``, ``va``, ``vsize``,
+      ``raw_size``, ``file_offset``, ``exec``, ``read``, ``write``)
+    - ``{"cmd": "list"}`` -> ``functions`` (``addr``, ``name``, ``origin`` in
+      ``{U, L, T}``, ``size``, optional ``name_source``, ``chunk_ranges``,
+      ``basic_blocks``)
+    - ``{"cmd": "exports"}`` / ``{"cmd": "imports"}`` / ``{"cmd": "strings"}``
+    - ``{"cmd": "xrefs", "addr": "0x..."}`` -> ``callers``, ``data_reads``,
+      ``data_writes``, ``addr_taken`` (plus optional ``target_addr`` / ``plt_stub``)
+    - ``{"cmd": "disasm", "addr": "0x...", "count": N}`` -> ``disasm`` or ``insns``
+    - ``{"cmd": "bytes", "addr": "0x...", "len": N}``, ``comment``, ``rename``, ``quit``
+"""
+
+from __future__ import annotations
+
+import atexit
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import threading
+import time
+import weakref
+from bisect import bisect_right
+from collections.abc import Iterator
+from typing import Any
+
+from xrefer.backend.base import Address, BackEnd, BackendError, BasicBlock, Function, FunctionType, Instruction, Operand, OperandType, Section, SectionType, String, StringEncType, Xref, XrefType
+
+_DISASM_LINE_RE = re.compile(r"^\s*([0-9A-Fa-f]+):\s+([0-9A-Fa-f]+)\s+([A-Za-z0-9_.]+)(?:\s+(.*))?$")
+_HEX_TOKEN_RE = re.compile(r"^(?:0x)?[0-9A-Fa-f]+h?$")
+_MEM_BRACKET_RE = re.compile(r"\[.*\]")
+_IMM_VALUE_RE = re.compile(r"0x[0-9A-Fa-f]+")
+_ACTIVE_BACKENDS: weakref.WeakSet[GenericBackend] = weakref.WeakSet()
+_DEFAULT_SERVE_ARGS = ("--serve",)
+
+
+def _cleanup_all_backends() -> None:
+    for backend in list(_ACTIVE_BACKENDS):
+        try:
+            backend.close()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_all_backends)
+
+
+def _parse_hex(val: Any) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    text = str(val).strip()
+    if not text:
+        return None
+    try:
+        return int(text, 0)
+    except ValueError:
+        return None
+
+
+def _resolve_backend_binary(explicit: str | None = None) -> str | None:
+    """Resolve the external analyzer binary from explicit arg or environment."""
+    candidates: list[str | None] = [
+        explicit,
+        os.environ.get("XREFER_GENERIC_BIN"),
+        os.environ.get("XREFER_BACKEND_BIN"),
+    ]
+    for cand in candidates:
+        if not cand:
+            continue
+        expanded = os.path.expanduser(cand)
+        resolved = shutil.which(expanded) if os.sep not in expanded else expanded
+        if resolved and os.path.isfile(resolved) and os.access(resolved, os.X_OK):
+            return os.path.abspath(resolved)
+    return None
+
+
+def _resolve_serve_args(explicit: tuple[str, ...] | None = None) -> tuple[str, ...]:
+    if explicit:
+        return tuple(explicit)
+    env_args = os.environ.get("XREFER_GENERIC_ARGS", "").strip()
+    if env_args:
+        parsed = tuple(shlex.split(env_args))
+        if parsed:
+            return parsed
+    return _DEFAULT_SERVE_ARGS
+
+
+def _resolve_xref_mode(explicit: str | None = None) -> str:
+    mode = (explicit or os.environ.get("XREFER_GENERIC_XREF_MODE") or "full").strip().lower()
+    return mode if mode in ("full", "xref_sites") else "full"
+
+
+def _infer_image_base_from_file(path: str, fmt: str, fallback_sections: list[dict[str, Any]]) -> int:
+    """Fallback image base detection when `info.image_base` is omitted."""
+    fmt_u = (fmt or "").upper()
+    try:
+        if "PE" in fmt_u:
+            import pefile
+
+            pe = pefile.PE(path, fast_load=True)
+            try:
+                return int(pe.OPTIONAL_HEADER.ImageBase)
+            finally:
+                pe.close()
+        if "ELF" in fmt_u:
+            from elftools.elf.elffile import ELFFile
+
+            with open(path, "rb") as fh:
+                elf = ELFFile(fh)
+                load_addrs = [
+                    seg["p_vaddr"] for seg in elf.iter_segments() if seg["p_type"] == "PT_LOAD"
+                ]
+                if load_addrs:
+                    return int(min(load_addrs))
+        if "MACH" in fmt_u:
+            with open(path, "rb") as fh:
+                data = fh.read(4096)
+            if len(data) >= 32:
+                magic = struct.unpack_from("<I", data, 0)[0]
+                if magic in (0xFEEDFACF, 0xFEEDFACE):
+                    is64 = magic == 0xFEEDFACF
+                    off = 32 if is64 else 28
+                    ncmds = struct.unpack_from("<I", data, 16)[0]
+                    for _ in range(min(ncmds, 64)):
+                        if off + 8 > len(data):
+                            break
+                        cmd, cmdsize = struct.unpack_from("<II", data, off)
+                        if cmd == 0x19 and off + 32 <= len(data):  # LC_SEGMENT_64
+                            segname = data[off + 8 : off + 24].split(b"\x00", 1)[0]
+                            if segname == b"__TEXT":
+                                return struct.unpack_from("<Q", data, off + 24)[0]
+                        elif cmd == 0x1 and off + 28 <= len(data):  # LC_SEGMENT
+                            segname = data[off + 8 : off + 24].split(b"\x00", 1)[0]
+                            if segname == b"__TEXT":
+                                return struct.unpack_from("<I", data, off + 24)[0]
+                        off += max(cmdsize, 8)
+    except Exception:
+        pass
+
+    vas = [_parse_hex(sec.get("va") or sec.get("start")) for sec in fallback_sections]
+    valid_vas = [va for va in vas if va is not None]
+    return min(valid_vas) & ~0xFFF if valid_vas else 0
+
+
+def _split_top_level_operands(op_str: str) -> list[str]:
+    if not op_str:
+        return []
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in op_str:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                parts.append(tok)
+            cur = []
+            continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_operand(tok: str) -> Operand:
+    tok = tok.strip()
+    if _MEM_BRACKET_RE.search(tok):
+        val = None
+        match = _IMM_VALUE_RE.search(tok)
+        if match:
+            val = Address(int(match.group(0), 16))
+        return Operand(OperandType.MEMORY, tok, val)
+    if _HEX_TOKEN_RE.match(tok):
+        clean = tok[:-1] if tok.endswith("h") else tok
+        try:
+            base = 16 if (tok.startswith("0x") or tok.endswith("h") or any(c in clean for c in "abcdefABCDEF")) else 10
+            return Operand(OperandType.IMMEDIATE, tok, Address(int(clean, base)))
+        except ValueError:
+            pass
+    if tok.isdigit() or (tok.startswith("-") and tok[1:].isdigit()):
+        return Operand(OperandType.IMMEDIATE, tok, Address(int(tok, 10)))
+    if len(tok) <= 6 and tok.isalnum():
+        return Operand(OperandType.REGISTER, tok, None)
+    return Operand(OperandType.OTHER, tok, None)
+
+
+def _normalize_blocks(raw_blocks: Any) -> list[BasicBlock] | None:
+    if not isinstance(raw_blocks, list) or not raw_blocks:
+        return None
+    parsed: list[BasicBlock] = []
+    for entry in raw_blocks:
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            b_start = _parse_hex(entry[0])
+            b_end = _parse_hex(entry[1])
+        elif isinstance(entry, dict):
+            b_start = _parse_hex(entry.get("start"))
+            b_end = _parse_hex(entry.get("end"))
+        else:
+            continue
+        if b_start is not None and b_end is not None and b_end > b_start:
+            parsed.append(BasicBlock(Address(b_start), Address(b_end)))
+    return parsed or None
+
+
+class GenericFunction(Function):
+    """Function implementation backed by structured JSON metadata and disassembly."""
+
+    def __init__(self, backend: GenericBackend, raw: dict[str, Any]):
+        self._backend = backend
+        self._start = Address(_parse_hex(raw.get("addr") or raw.get("va")) or 0)
+        self._name = str(raw.get("name") or f"sub_{self._start.value:x}")
+        self._display_name = str(raw.get("display_name") or self._name)
+        self._origin = str(raw.get("origin") or "?")
+        self._name_source = str(raw.get("name_source") or "")
+        self._size = int(raw.get("size") or 0)
+        self._chunk_ranges = self._parse_chunk_ranges(raw.get("chunk_ranges"))
+        self._cached_blocks: list[BasicBlock] | None = _normalize_blocks(raw.get("basic_blocks") or raw.get("blocks_list"))
+
+    @staticmethod
+    def _parse_chunk_ranges(raw_chunks: Any) -> list[tuple[int, int]] | None:
+        if not isinstance(raw_chunks, list) or not raw_chunks:
+            return None
+        spans: list[tuple[int, int]] = []
+        for item in raw_chunks:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                s = _parse_hex(item[0])
+                e = _parse_hex(item[1])
+            elif isinstance(item, dict):
+                s = _parse_hex(item.get("start"))
+                e = _parse_hex(item.get("end"))
+            else:
+                continue
+            if s is not None and e is not None and e > s:
+                spans.append((s, e))
+        return spans or None
+
+    @property
+    def start(self) -> Address:
+        return self._start
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @name.setter
+    def name(self, value: str) -> None:
+        self._backend._rename_function(self._start, value)
+        self._name = value
+
+    @property
+    def type(self) -> FunctionType:
+        if self._origin == "T":
+            return FunctionType.THUNK
+        if self._origin == "L":
+            return FunctionType.LIBRARY
+        return FunctionType.NORMAL
+
+    @property
+    def is_thunk(self) -> bool:
+        return self._origin == "T"
+
+    @property
+    def has_default_name(self) -> bool:
+        if self._name_source in ("auto", "default", "dummy", "generated"):
+            return True
+        if self._name_source in ("symbol", "user", "pdb", "dwarf", "fid", "import", "export"):
+            return False
+        if super().has_default_name:
+            return True
+        return self._name.startswith(("sub_", "func_", "unknown"))
+
+    @property
+    def chunk_ranges(self) -> list[tuple[int, int]] | None:
+        if self._chunk_ranges is not None:
+            return self._chunk_ranges
+        if self._size > 0:
+            return [(self._start.value, self._start.value + self._size)]
+        return None
+
+    @property
+    def basic_blocks(self) -> Iterator[BasicBlock]:
+        if self._cached_blocks is None:
+            self._cached_blocks = self._backend._compute_function_blocks(self)
+        return iter(self._cached_blocks)
+
+    def contains(self, address: Address) -> bool:
+        val = int(address)
+        if self._chunk_ranges is not None:
+            return any(s <= val < e for s, e in self._chunk_ranges)
+        if self._size > 0 and self._start.value <= val < self._start.value + self._size:
+            return True
+        if self._cached_blocks is not None:
+            return any(bb.contains(address) for bb in self._cached_blocks)
+        return False
+
+
+class GenericSection(Section):
+    """Section wrapper over JSON segment/section descriptors."""
+
+    def __init__(self, sec_dict: dict[str, Any]):
+        self._name = str(sec_dict.get("name") or "")
+        start_val = _parse_hex(sec_dict.get("va") or sec_dict.get("start")) or 0
+        vsize = int(sec_dict.get("vsize") or sec_dict.get("size") or 0)
+        raw_size = int(sec_dict.get("raw_size") or 0)
+        span = max(vsize, raw_size, 1) if (vsize or raw_size) else 0
+        self._start = Address(start_val)
+        self._end = Address(start_val + span)
+        self._vsize = vsize
+        self._raw_size = raw_size
+        self._file_offset = _parse_hex(sec_dict.get("file_offset"))
+        self._exec = bool(sec_dict.get("exec"))
+        self._write = bool(sec_dict.get("write"))
+        self._read = bool(sec_dict.get("read"))
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def start(self) -> Address:
+        return self._start
+
+    @property
+    def end(self) -> Address:
+        return self._end
+
+    @property
+    def is_readable(self) -> bool:
+        return self._read
+
+    @property
+    def type(self) -> SectionType:
+        if self._exec:
+            return SectionType.CODE
+        if self._raw_size == 0 and (self._write or self._name == ".bss"):
+            return SectionType.BSS
+        if self._read or self._write:
+            return SectionType.DATA
+        return SectionType.UNKNOWN
+
+    @property
+    def perm(self) -> str:
+        r = "r" if self._read else "-"
+        w = "w" if self._write else "-"
+        x = "x" if self._exec else "-"
+        return f"{r}{w}{x}"
+
+
+class GenericString(String):
+    """String entry backed by external analyzer metadata."""
+
+    def __init__(self, raw: dict[str, Any]):
+        self._address = Address(_parse_hex(raw.get("va") or raw.get("addr")) or 0)
+        self._content = str(raw.get("value") or "")
+        enc = str(raw.get("encoding") or "utf8").lower()
+        if "16" in enc:
+            self._encoding = StringEncType.UTF16
+            self._length = len(self._content) * 2
+        elif "32" in enc:
+            self._encoding = StringEncType.UTF32
+            self._length = len(self._content) * 4
+        else:
+            self._encoding = StringEncType.UTF8
+            self._length = len(self._content.encode("utf-8", errors="replace"))
+        self._xref_count = int(raw.get("xref_count") or 0)
+
+    @property
+    def address(self) -> Address:
+        return self._address
+
+    @property
+    def content(self) -> str:
+        return self._content
+
+    @property
+    def length(self) -> int:
+        return self._length
+
+    @property
+    def encoding(self) -> StringEncType:
+        return self._encoding
+
+
+class GenericXref(Xref):
+    """Cross-reference edge."""
+
+    def __init__(self, source: Address, target: Address, xref_type: XrefType):
+        self._source = source
+        self._target = target
+        self._type = xref_type
+
+    @property
+    def source(self) -> Address:
+        return self._source
+
+    @property
+    def target(self) -> Address:
+        return self._target
+
+    @property
+    def type(self) -> XrefType:
+        return self._type
+
+
+class GenericBackend(BackEnd):
+    """Tool-agnostic XRefer backend communicating over stdio JSONL + optional CLI JSON."""
+
+    def __init__(
+        self,
+        binary_path: str,
+        backend_bin: str | None = None,
+        serve_args: tuple[str, ...] | None = None,
+        disasm_mode: str | None = None,
+    ):
+        super().__init__()
+        self._path = os.path.abspath(binary_path)
+        if not os.path.isfile(self._path):
+            raise BackendError(f"Binary not found: {self._path}")
+        self._backend_bin = _resolve_backend_binary(backend_bin)
+        if not self._backend_bin:
+            raise BackendError(
+                "Generic backend requires an analyzer executable via --backend-bin "
+                "or XREFER_GENERIC_BIN / XREFER_BACKEND_BIN"
+            )
+        self._serve_args = _resolve_serve_args(serve_args)
+        self._disasm_mode = _resolve_xref_mode(disasm_mode)
+        self._reset_state()
+        self._initialize()
+        _ACTIVE_BACKENDS.add(self)
+
+    def _reset_state(self) -> None:
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen[str] | None = None
+        self.timings: dict[str, float] = {}
+
+        self._info: dict[str, Any] = {}
+        self._sections: list[GenericSection] = []
+        self._raw_imports: list[dict[str, Any]] = []
+        self._raw_strings: list[dict[str, Any]] = []
+        self._exports: list[tuple[str, Address]] = []
+        self._functions: dict[int, GenericFunction] = {}
+        self._func_addrs: list[int] = []
+        self._name_to_addr: dict[str, int] = {}
+        self._addr_to_name: dict[int, str] = {}
+        self._image_base: int = 0
+        self._file_bytes: bytes | None = None
+
+        self._xrefs_loaded = False
+        self._xrefs_to: dict[int, list[GenericXref]] = {}
+        self._xrefs_from: dict[int, list[GenericXref]] = {}
+        self._iat_slot_addrs: set[int] = set()
+
+        self._disasm_loaded_funcs: set[int] = set()
+        self._all_disasm_loaded = False
+        self._insns_by_addr: dict[int, Instruction] = {}
+        self._func_insn_addrs: dict[int, list[int]] = {}
+        self._all_insn_addrs_sorted: list[int] = []
+
+    def _start_serve(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        cmd = [self._backend_bin, *self._serve_args, self._path]
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1024 * 1024,
+        )
+
+    def _rpc_batch(self, cmds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not cmds:
+            return []
+        with self._lock:
+            self._start_serve()
+            assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+            proc = self._proc
+
+            def _writer() -> None:
+                chunk: list[str] = []
+                for c in cmds:
+                    chunk.append(json.dumps(c) + "\n")
+                    if len(chunk) >= 512:
+                        proc.stdin.write("".join(chunk))
+                        proc.stdin.flush()
+                        chunk.clear()
+                if chunk:
+                    proc.stdin.write("".join(chunk))
+                    proc.stdin.flush()
+
+            wt = threading.Thread(target=_writer, daemon=True)
+            wt.start()
+            replies: list[dict[str, Any]] = []
+            for _ in range(len(cmds)):
+                line = proc.stdout.readline()
+                if not line:
+                    raise BackendError("Generic backend JSONL session terminated unexpectedly")
+                replies.append(json.loads(line))
+            wt.join()
+            return replies
+
+    def _rpc(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        return self._rpc_batch([cmd])[0]
+
+    def _spawn_json_subcommand(self, subcommand: str) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [self._backend_bin, subcommand, self._path, "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    @staticmethod
+    def _collect_json_list(proc: subprocess.Popen[str], list_key: str) -> list[dict[str, Any]] | None:
+        out, _ = proc.communicate()
+        if proc.returncode != 0 or not out.strip():
+            return None
+        try:
+            parsed = json.loads(out)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict) and isinstance(parsed.get(list_key), list):
+            return parsed[list_key]
+        return None
+
+    def _initialize(self) -> None:
+        t0 = time.perf_counter()
+        # Query CLI subcommands concurrently when supported; fall back to stdio
+        # JSONL replies if a tool exposes only the stdio protocol.
+        imp_proc = self._spawn_json_subcommand("imports")
+        str_proc = self._spawn_json_subcommand("strings")
+
+        replies = self._rpc_batch([
+            {"cmd": "info"},
+            {"cmd": "list"},
+            {"cmd": "exports"},
+        ])
+        self._info = replies[0]
+        raw_funcs = replies[1].get("functions", [])
+        raw_exports = replies[2].get("exports", [])
+        t_serve = time.perf_counter() - t0
+
+        cli_imports = self._collect_json_list(imp_proc, "imports")
+        cli_strings = self._collect_json_list(str_proc, "strings")
+
+        fallback_cmds: list[tuple[str, dict[str, Any]]] = []
+        if cli_imports is None:
+            fallback_cmds.append(("imports", {"cmd": "imports"}))
+        else:
+            self._raw_imports = cli_imports
+        if cli_strings is None:
+            fallback_cmds.append(("strings", {"cmd": "strings", "min_len": 1}))
+        else:
+            self._raw_strings = cli_strings
+
+        if fallback_cmds:
+            fb_replies = self._rpc_batch([c for _, c in fallback_cmds])
+            for (kind, _), resp in zip(fallback_cmds, fb_replies, strict=False):
+                if resp.get("ok"):
+                    if kind == "imports":
+                        self._raw_imports = resp.get("imports", [])
+                    elif kind == "strings":
+                        self._raw_strings = resp.get("strings", [])
+
+        t_init = time.perf_counter() - t0
+        self.timings["serve_startup_s"] = t_serve
+        self.timings["total_init_s"] = t_init
+
+        raw_sections = self._info.get("sections", [])
+        self._sections = [GenericSection(s) for s in raw_sections]
+        explicit_base = _parse_hex(self._info.get("image_base"))
+        self._image_base = (
+            explicit_base
+            if explicit_base is not None
+            else _infer_image_base_from_file(self._path, str(self._info.get("format") or ""), raw_sections)
+        )
+
+        for exp in raw_exports:
+            name = str(exp.get("name") or "")
+            va = _parse_hex(exp.get("va") or exp.get("addr"))
+            if name and va is not None:
+                self._exports.append((name, Address(va)))
+                self._addr_to_name.setdefault(va, name)
+                self._name_to_addr.setdefault(name, va)
+
+        for rf in raw_funcs:
+            fn = GenericFunction(self, rf)
+            va = fn.start.value
+            self._functions[va] = fn
+            self._addr_to_name[va] = fn.name
+            self._name_to_addr.setdefault(fn.name, va)
+            if fn._display_name and fn._display_name != fn.name:
+                self._name_to_addr.setdefault(fn._display_name, va)
+
+        self._func_addrs = sorted(self._functions.keys())
+
+        for imp in self._raw_imports:
+            name = str(imp.get("name") or "")
+            slot_va = _parse_hex(imp.get("slot_addr") or imp.get("slot_va"))
+            if slot_va is not None:
+                self._iat_slot_addrs.add(slot_va)
+                if name:
+                    self._addr_to_name.setdefault(slot_va, name)
+                    self._name_to_addr.setdefault(name, slot_va)
+
+    def _ensure_xrefs_loaded(self) -> None:
+        if self._xrefs_loaded:
+            return
+        t0 = time.perf_counter()
+        targets: list[str] = []
+        seen: set[str] = set()
+
+        def _add(va_hex: str | None) -> None:
+            if va_hex and va_hex not in seen:
+                seen.add(va_hex)
+                targets.append(va_hex)
+
+        for va in self._func_addrs:
+            _add(f"0x{va:x}")
+        for imp in self._raw_imports:
+            slot_val = imp.get("slot_addr") or imp.get("slot_va")
+            addr_val = imp.get("addr") or imp.get("va")
+            _add(slot_val)
+            if addr_val and addr_val != slot_val:
+                _add(addr_val)
+        for st in self._raw_strings:
+            xref_cnt = st.get("xref_count")
+            if xref_cnt is None or int(xref_cnt) > 0:
+                _add(st.get("va") or st.get("addr"))
+
+        cmds = [{"cmd": "xrefs", "addr": t} for t in targets]
+        replies = self._rpc_batch(cmds)
+        for t_hex, resp in zip(targets, replies, strict=False):
+            if resp.get("ok"):
+                self._ingest_xref_reply(int(t_hex, 16), resp)
+
+        # Pre-populate empty lists so later get_xrefs_to() calls on zero-xref
+        # strings do not trigger thousands of round-trips.
+        for t_hex in targets:
+            self._xrefs_to.setdefault(int(t_hex, 16), [])
+        for st in self._raw_strings:
+            st_va = _parse_hex(st.get("va") or st.get("addr"))
+            if st_va is not None:
+                self._xrefs_to.setdefault(st_va, [])
+
+        self._xrefs_loaded = True
+        self.timings["bulk_xrefs_s"] = time.perf_counter() - t0
+        self.timings["bulk_xref_queries"] = float(len(targets))
+
+    def _ingest_xref_reply(self, target_va: int, resp: dict[str, Any]) -> None:
+        target_addr = Address(target_va)
+        seen_edges: set[tuple[int, XrefType]] = {
+            (x.source.value, x.type) for x in self._xrefs_to.get(target_va, ())
+        }
+
+        def _record(src_va: int, xtype: XrefType, dst_addr: Address = target_addr) -> None:
+            dst_val = dst_addr.value
+            if dst_val == target_va and (src_va, xtype) in seen_edges:
+                return
+            if dst_val == target_va:
+                seen_edges.add((src_va, xtype))
+            xref = GenericXref(Address(src_va), dst_addr, xtype)
+            bucket = self._xrefs_to.setdefault(dst_val, [])
+            if not any(x.source.value == src_va and x.type == xtype for x in bucket):
+                bucket.append(xref)
+            from_bucket = self._xrefs_from.setdefault(src_va, [])
+            if not any(x.target.value == dst_val and x.type == xtype for x in from_bucket):
+                from_bucket.append(xref)
+
+        data_reads = resp.get("data_reads") or []
+        for key, xtype in (
+            ("data_reads", XrefType.DATA_READ),
+            ("data_writes", XrefType.DATA_WRITE),
+            ("addr_taken", XrefType.DATA_OFFSET),
+        ):
+            for entry in resp.get(key) or ():
+                insn_va = _parse_hex(entry.get("insn_addr") or entry.get("va"))
+                if insn_va is None:
+                    continue
+                if "target_addr" in entry:
+                    tgt = _parse_hex(entry.get("target_addr"))
+                    if tgt is not None:
+                        _record(insn_va, xtype, Address(tgt))
+                else:
+                    _record(insn_va, xtype)
+
+        # Skip callers duplicated on GOT/IAT slots when an associated thunk +
+        # data_reads edge already connects the thunk to the slot.
+        is_thunked_slot = (target_va in self._iat_slot_addrs) and bool(resp.get("plt_stub")) and bool(data_reads)
+        if not is_thunked_slot:
+            for c in resp.get("callers") or ():
+                site_va = _parse_hex(c.get("call_site") or c.get("va") or c.get("caller_addr"))
+                if site_va is not None:
+                    _record(site_va, XrefType.CALL)
+
+    @staticmethod
+    def _parse_disasm_insns(resp: dict[str, Any]) -> list[Instruction]:
+        parsed: list[Instruction] = []
+        structured = resp.get("insns")
+        if isinstance(structured, list):
+            for row in structured:
+                va = _parse_hex(row.get("va") or row.get("addr"))
+                if va is None:
+                    continue
+                mnem = str(row.get("mnemonic") or "")
+                op_raw = str(row.get("operands") or "")
+                ops = tuple(_parse_operand(tok) for tok in _split_top_level_operands(op_raw))
+                parsed.append(Instruction(Address(va), mnem, ops, f"{mnem} {op_raw}".strip()))
+            return parsed
+
+        for line in str(resp.get("disasm") or "").splitlines():
+            match = _DISASM_LINE_RE.match(line)
+            if not match:
+                continue
+            va = int(match.group(1), 16)
+            mnem = match.group(3)
+            op_raw = (match.group(4) or "").split(";", 1)[0].strip()
+            ops = tuple(_parse_operand(tok) for tok in _split_top_level_operands(op_raw))
+            parsed.append(Instruction(Address(va), mnem, ops, f"{mnem} {op_raw}".strip()))
+        return parsed
+
+    def _parse_disasm_reply(self, func_va: int, resp: dict[str, Any]) -> list[int]:
+        insns: list[int] = []
+        fn = self._functions.get(func_va)
+        end_bound = (func_va + fn._size) if (fn and fn._size > 0) else None
+        for inst in self._parse_disasm_insns(resp):
+            va = inst.address.value
+            if end_bound is not None and not (func_va <= va < end_bound):
+                continue
+            self._insns_by_addr[va] = inst
+            insns.append(va)
+
+        insns.sort()
+        self._func_insn_addrs[func_va] = insns
+        self._disasm_loaded_funcs.add(func_va)
+        return insns
+
+    def _ensure_all_disasm(self) -> None:
+        if self._all_disasm_loaded:
+            return
+        t0 = time.perf_counter()
+        pending = [va for va in self._func_addrs if va not in self._disasm_loaded_funcs]
+        if pending:
+            cmds = [
+                {
+                    "cmd": "disasm",
+                    "addr": f"0x{va:x}",
+                    "count": max(64, min(65536, self._functions[va]._size or 256)),
+                }
+                for va in pending
+            ]
+            replies = self._rpc_batch(cmds)
+            for va, resp in zip(pending, replies, strict=False):
+                if resp.get("ok"):
+                    self._parse_disasm_reply(va, resp)
+        self._all_insn_addrs_sorted = sorted(self._insns_by_addr.keys())
+        self._all_disasm_loaded = True
+        self.timings["bulk_disasm_s"] = time.perf_counter() - t0
+
+    def _ensure_func_disasm(self, func_va: int) -> list[int]:
+        if func_va in self._disasm_loaded_funcs:
+            return self._func_insn_addrs.get(func_va, [])
+        fn = self._functions.get(func_va)
+        cnt = max(64, min(65536, fn._size if fn and fn._size > 0 else 512))
+        resp = self._rpc({"cmd": "disasm", "addr": f"0x{func_va:x}", "count": cnt})
+        if resp.get("ok"):
+            return self._parse_disasm_reply(func_va, resp)
+        self._disasm_loaded_funcs.add(func_va)
+        self._func_insn_addrs[func_va] = []
+        return []
+
+    def _compute_function_blocks(self, func: GenericFunction) -> list[BasicBlock]:
+        """Reconstruct CFG basic blocks from branch targets when not provided inline."""
+        insns = self._ensure_func_disasm(func.start.value)
+        if not insns:
+            if func._size > 0:
+                return [BasicBlock(func.start, Address(func.start.value + func._size))]
+            return []
+
+        func_end = func.start.value + max(1, func._size)
+        insn_set = set(insns)
+        leaders: set[int] = {insns[0]}
+
+        for idx, va in enumerate(insns):
+            inst = self._insns_by_addr[va]
+            mnem = inst.mnemonic.lower()
+            is_cond_jcc = mnem.startswith(("j", "b.", "cb", "tb", "bneq", "beq", "bne")) and mnem not in (
+                "jmp",
+                "b",
+                "br",
+                "jr",
+            )
+            is_uncond_jmp = mnem in ("jmp", "b", "br", "jr")
+            is_ret = mnem.startswith("ret") or mnem in ("retn", "retq", "bx")
+
+            if is_cond_jcc or is_uncond_jmp:
+                for op in inst.operands:
+                    if op.value is not None and func.start.value <= op.value.value < func_end and op.value.value in insn_set:
+                        leaders.add(op.value.value)
+                if idx + 1 < len(insns):
+                    leaders.add(insns[idx + 1])
+            elif is_ret and idx + 1 < len(insns):
+                leaders.add(insns[idx + 1])
+
+        sorted_leaders = sorted(leaders)
+        blocks: list[BasicBlock] = []
+        for i, b_start in enumerate(sorted_leaders):
+            b_end = sorted_leaders[i + 1] if i + 1 < len(sorted_leaders) else func_end
+            if b_end > b_start:
+                blocks.append(BasicBlock(Address(b_start), Address(b_end)))
+        return blocks
+
+    def _rename_function(self, addr: Address, new_name: str) -> None:
+        resp = self._rpc({"cmd": "rename", "addr": f"0x{addr.value:x}", "name": new_name})
+        if resp.get("ok"):
+            self._addr_to_name[addr.value] = new_name
+            self._name_to_addr[new_name] = addr.value
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write('{"cmd":"quit"}\n')
+                    proc.stdin.flush()
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+                proc.wait()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __getstate__(self) -> dict[str, Any]:
+        # Strip live subprocess and threading state before .xrefer pickling.
+        return {
+            "_path": self._path,
+            "_backend_bin": self._backend_bin,
+            "_serve_args": self._serve_args,
+            "_disasm_mode": self._disasm_mode,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._reset_state()
+
+    @property
+    def name(self) -> str:
+        return "generic"
+
+    @property
+    def image_base(self) -> Address:
+        return Address(self._image_base)
+
+    @property
+    def size(self) -> int:
+        explicit_sz = self._info.get("file_size")
+        if isinstance(explicit_sz, int) and explicit_sz > 0:
+            return explicit_sz
+        return os.path.getsize(self._path)
+
+    def _binary_hash_impl(self) -> str:
+        h = hashlib.sha256()
+        with open(self._path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def filetype(self) -> str:
+        fmt = str(self._info.get("format") or "")
+        arch = str(self._info.get("arch_name") or self._info.get("arch") or "")
+        bits = self._info.get("bits")
+        if fmt == "PE":
+            return f"Portable executable for {arch} ({'PE+' if bits == 64 else 'PE'})"
+        if fmt == "ELF":
+            return f"ELF{bits or ''} ({arch})"
+        return f"{fmt} ({arch})" if arch else fmt
+
+    def functions(self) -> Iterator[Function]:
+        return (self._functions[va] for va in self._func_addrs)
+
+    def get_function_at(self, address: Address) -> Function | None:
+        va = int(address)
+        if va in self._functions:
+            return self._functions[va]
+        idx = bisect_right(self._func_addrs, va) - 1
+        if idx >= 0:
+            cand = self._functions[self._func_addrs[idx]]
+            if cand.contains(address):
+                return cand
+        for fn in self._functions.values():
+            if fn.contains(address):
+                return fn
+        return None
+
+    def strings(self, min_length: int = String.MIN_LENGTH) -> Iterator[String]:
+        for raw in self._raw_strings:
+            val = raw.get("value")
+            if isinstance(val, str) and len(val) >= min_length:
+                yield GenericString(raw)
+
+    def get_name_at(self, address: Address) -> str:
+        return self._addr_to_name.get(int(address), "")
+
+    def get_address_for_name(self, name: str) -> Address | None:
+        va = self._name_to_addr.get(name)
+        return Address(va) if va is not None else None
+
+    def get_xrefs_to(self, address: Address) -> Iterator[Xref]:
+        self._ensure_xrefs_loaded()
+        va = int(address)
+        if va not in self._xrefs_to:
+            resp = self._rpc({"cmd": "xrefs", "addr": f"0x{va:x}"})
+            if resp.get("ok"):
+                self._ingest_xref_reply(va, resp)
+            self._xrefs_to.setdefault(va, [])
+        return iter(self._xrefs_to.get(va, ()))
+
+    def get_xrefs_from(self, address: Address, far_only: bool = False) -> Iterator[Xref]:
+        self._ensure_xrefs_loaded()
+        refs = self._xrefs_from.get(int(address), ())
+        if not far_only:
+            return iter(refs)
+        fn = self.get_function_at(address)
+        if fn is None:
+            return iter(refs)
+        return (r for r in refs if not fn.contains(r.target))
+
+    def read_bytes(self, address: Address, size: int) -> bytes | None:
+        if size <= 0:
+            return b""
+        va = int(address)
+        if self._info.get("was_unpacked"):
+            out = bytearray()
+            rem = size
+            cur = va
+            while rem > 0:
+                chunk_len = min(rem, 4096)
+                resp = self._rpc({"cmd": "bytes", "addr": f"0x{cur:x}", "len": chunk_len})
+                hx = resp.get("bytes")
+                if not resp.get("ok") or not hx:
+                    break
+                out.extend(bytes.fromhex(hx))
+                got = len(hx) // 2
+                if got < chunk_len:
+                    break
+                cur += got
+                rem -= got
+            return bytes(out) if out else None
+
+        if self._file_bytes is None:
+            with open(self._path, "rb") as fh:
+                self._file_bytes = fh.read()
+
+        for sec in self._sections:
+            if sec.start.value <= va < sec.end.value:
+                rel = va - sec.start.value
+                avail = sec.end.value - va
+                take = min(size, avail)
+                if sec._file_offset is None or sec._raw_size <= rel:
+                    return b"\x00" * take
+                f_start = sec._file_offset + rel
+                backed = min(take, max(0, sec._raw_size - rel), max(0, len(self._file_bytes) - f_start))
+                chunk = self._file_bytes[f_start : f_start + backed]
+                if len(chunk) < take:
+                    chunk += b"\x00" * (take - len(chunk))
+                return chunk
+        return None
+
+    def instructions(self, start: Address, end: Address) -> Iterator[Address]:
+        s_val = int(start)
+        e_val = int(end)
+        fn = self.get_function_at(start)
+        if self._disasm_mode == "xref_sites":
+            self._ensure_xrefs_loaded()
+            return (
+                Address(addr)
+                for addr in sorted(a for a in self._xrefs_from if s_val <= a < e_val)
+            )
+        if fn is not None and len(self._disasm_loaded_funcs) == 0 and s_val == fn.start.value:
+            self._ensure_all_disasm()
+        elif fn is not None:
+            self._ensure_func_disasm(fn.start.value)
+        if fn is not None and fn.start.value in self._func_insn_addrs:
+            return (
+                Address(a)
+                for a in self._func_insn_addrs[fn.start.value]
+                if s_val <= a < e_val
+            )
+        if self._all_disasm_loaded:
+            lo = bisect_right(self._all_insn_addrs_sorted, s_val - 1)
+            out: list[Address] = []
+            while lo < len(self._all_insn_addrs_sorted) and self._all_insn_addrs_sorted[lo] < e_val:
+                out.append(Address(self._all_insn_addrs_sorted[lo]))
+                lo += 1
+            return iter(out)
+
+        cnt = max(16, min(4096, e_val - s_val))
+        resp = self._rpc({"cmd": "disasm", "addr": f"0x{s_val:x}", "count": cnt})
+        if not resp.get("ok"):
+            return iter(())
+        out_addrs: list[Address] = []
+        for inst in self._parse_disasm_insns(resp):
+            va = inst.address.value
+            if s_val <= va < e_val:
+                self._insns_by_addr[va] = inst
+                out_addrs.append(inst.address)
+        return iter(out_addrs)
+
+    def _get_sections_impl(self) -> Iterator[Section]:
+        return iter(self._sections)
+
+    def get_section_by_name(self, name: str) -> Section | None:
+        for sec in self._sections:
+            if sec.name == name:
+                return sec
+        return None
+
+    def _get_raw_imports(self) -> Iterator[tuple[Address, str, str]]:
+        for imp in self._raw_imports:
+            name = str(imp.get("name") or "")
+            if not name:
+                continue
+            slot_va = _parse_hex(imp.get("slot_addr") or imp.get("slot_va"))
+            imp_va = _parse_hex(imp.get("addr") or imp.get("va"))
+            target_va = slot_va if slot_va is not None else imp_va
+            if target_va is None:
+                continue
+            lib = str(imp.get("library") or imp.get("module") or "")
+            if lib.lower() in ("dynsym", "got", "plt", "external", ""):
+                lib = "GLIBC" if str(self._info.get("format") or "") == "ELF" else "unknown"
+            yield (Address(target_va), name, lib)
+
+    def get_exports(self) -> Iterator[tuple[str, Address]]:
+        return iter(self._exports)
+
+    def _add_user_xref_impl(self, source: Address, target: Address) -> None:
+        self._ensure_xrefs_loaded()
+        xref = GenericXref(source, target, XrefType.CALL)
+        self._xrefs_to.setdefault(int(target), []).append(xref)
+        self._xrefs_from.setdefault(int(source), []).append(xref)
+
+    def _set_comment_impl(self, address: Address, comment: str) -> None:
+        self._rpc({"cmd": "comment", "addr": f"0x{int(address):x}", "comment": comment})
+
+    def _set_function_comment_impl(self, address: Address, comment: str) -> None:
+        self._rpc({"cmd": "comment", "addr": f"0x{int(address):x}", "comment": comment})
+
+    def _path_impl(self) -> str:
+        return self._path
+
+    def _get_disassembly_impl(self, address: Address) -> Instruction:
+        va = int(address)
+        if va in self._insns_by_addr:
+            return self._insns_by_addr[va]
+        fn = self.get_function_at(address)
+        if fn is not None:
+            self._ensure_func_disasm(fn.start.value)
+            if va in self._insns_by_addr:
+                return self._insns_by_addr[va]
+        resp = self._rpc({"cmd": "disasm", "addr": f"0x{va:x}", "count": 4})
+        if resp.get("ok"):
+            for inst in self._parse_disasm_insns(resp):
+                if inst.address.value == va:
+                    self._insns_by_addr[va] = inst
+                    return inst
+        return Instruction(Address(va), "", (), "")
+
+    def _resolve_file_offset_impl(self, file_offset: int) -> Address | None:
+        for sec in self._sections:
+            if sec._file_offset is None:
+                continue
+            span = min(sec._raw_size, sec._vsize) if sec._vsize else sec._raw_size
+            if span > 0 and sec._file_offset <= file_offset < sec._file_offset + span:
+                return Address(sec.start.value + (file_offset - sec._file_offset))
+        return None

@@ -245,7 +245,7 @@ class LanguageBase(ABC):
 
         current_name = entry_function.name
         normalized = current_name.lower()
-        placeholder_prefixes = ("fun_", "sub_", "entry")
+        placeholder_prefixes = ("fun_", "func_", "sub_", "entry")
         if current_name and not normalized.startswith(placeholder_prefixes):
             return
         if current_name == preferred:
