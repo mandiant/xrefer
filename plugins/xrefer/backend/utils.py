@@ -97,3 +97,9 @@ def _dump_indirect_calls_ghidra(program):
                     # Don't break here - continue processing remaining pcode operations
 
     return indirect_calls
+
+
+def _dump_indirect_calls_generic():
+    """Return indirect call sites for generic external CLI/JSONL backends."""
+    return []
+

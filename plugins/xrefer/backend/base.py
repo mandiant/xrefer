@@ -10,10 +10,10 @@ from enum import Enum, auto
 from typing import List, Optional, Tuple
 
 # Common disassembler-generated function-name prefixes (IDA sub_/nullsub_/loc_,
-# Ghidra FUN_, Binary Ninja sub_). Used by Function.has_default_name's portable
-# fallback; backends with a precise API override the property.
+# Ghidra FUN_, Binary Ninja sub_, generic func_). Used by Function.has_default_name's
+# portable fallback; backends with a precise API override the property.
 _DEFAULT_NAME_RE = re.compile(
-    r"^(sub|nullsub|funcsub|fun|loc|locret|unknown_libname|j_nullsub)_[0-9A-Fa-f]+",
+    r"^(sub|nullsub|funcsub|fun|func|loc|locret|unknown_libname|j_nullsub)_[0-9A-Fa-f]+",
     re.IGNORECASE,
 )
 
