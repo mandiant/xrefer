@@ -75,6 +75,11 @@ def _parse_hex(val: Any) -> int | None:
         return None
 
 
+def _parse_nonzero_hex(val: Any) -> int | None:
+    parsed = _parse_hex(val)
+    return parsed if parsed else None
+
+
 def _resolve_backend_binary(explicit: str | None = None) -> str | None:
     """Resolve the external analyzer binary from explicit arg or environment."""
     candidates: list[str | None] = [
@@ -621,12 +626,17 @@ class GenericBackend(BackEnd):
 
         for imp in self._raw_imports:
             name = str(imp.get("name") or "")
-            slot_va = _parse_hex(imp.get("slot_addr") or imp.get("slot_va"))
+            slot_va = _parse_nonzero_hex(imp.get("slot_addr") or imp.get("slot_va"))
             if slot_va is not None:
                 self._iat_slot_addrs.add(slot_va)
                 if name:
                     self._addr_to_name.setdefault(slot_va, name)
                     self._name_to_addr.setdefault(name, slot_va)
+            elif name:
+                imp_va = _parse_nonzero_hex(imp.get("addr") or imp.get("va"))
+                if imp_va is not None:
+                    self._addr_to_name.setdefault(imp_va, name)
+                    self._name_to_addr.setdefault(name, imp_va)
 
     def _ensure_xrefs_loaded(self) -> None:
         if self._xrefs_loaded:
@@ -643,11 +653,12 @@ class GenericBackend(BackEnd):
         for va in self._func_addrs:
             _add(f"0x{va:x}")
         for imp in self._raw_imports:
-            slot_val = imp.get("slot_addr") or imp.get("slot_va")
-            addr_val = imp.get("addr") or imp.get("va")
-            _add(slot_val)
-            if addr_val and addr_val != slot_val:
-                _add(addr_val)
+            slot_va = _parse_nonzero_hex(imp.get("slot_addr") or imp.get("slot_va"))
+            addr_va = _parse_nonzero_hex(imp.get("addr") or imp.get("va"))
+            if slot_va is not None:
+                _add(f"0x{slot_va:x}")
+            if addr_va is not None and addr_va != slot_va:
+                _add(f"0x{addr_va:x}")
         for st in self._raw_strings:
             xref_cnt = st.get("xref_count")
             if xref_cnt is None or int(xref_cnt) > 0:
@@ -1050,8 +1061,8 @@ class GenericBackend(BackEnd):
             name = str(imp.get("name") or "")
             if not name:
                 continue
-            slot_va = _parse_hex(imp.get("slot_addr") or imp.get("slot_va"))
-            imp_va = _parse_hex(imp.get("addr") or imp.get("va"))
+            slot_va = _parse_nonzero_hex(imp.get("slot_addr") or imp.get("slot_va"))
+            imp_va = _parse_nonzero_hex(imp.get("addr") or imp.get("va"))
             target_va = slot_va if slot_va is not None else imp_va
             if target_va is None:
                 continue

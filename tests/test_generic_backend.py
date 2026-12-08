@@ -290,3 +290,86 @@ def test_cli_accepts_generic_backend_without_env(tmp_path, monkeypatch):
     assert captured["file_path"] == sample.resolve()
     assert captured["backend_bin"] == str(tool)
     assert captured["disasm_mode"] == "xref_sites"
+
+
+def test_generic_backend_zero_slot_addr_falls_back_to_import_va(tmp_path):
+    """Imports reporting slot_addr=0x0 must fall back to addr/va instead of Address(0)."""
+    script = tmp_path / "fake_zero_slot_tool.py"
+    rpc_log = tmp_path / "zero_slot_rpc.log"
+    script.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+if args and args[0] == "imports" and "--json" in args:
+    print(json.dumps([
+        {{"addr": "0x100003ed4", "va": "0x100003ed4", "slot_addr": "0x0", "library": "stub", "name": "_printf"}},
+        {{"addr": "0x0", "va": "0x0", "slot_addr": "0x0", "library": "dynsym", "name": "unresolved_zero"}},
+    ]))
+    sys.exit(0)
+if args and args[0] == "strings" and "--json" in args:
+    print("[]")
+    sys.exit(0)
+if "--serve" in args:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        cmd = json.loads(line)
+        op = cmd.get("cmd")
+        if op == "quit":
+            print(json.dumps({{"ok": True}}), flush=True)
+            break
+        if op == "info":
+            print(json.dumps({{
+                "ok": True,
+                "format": "Mach-O",
+                "arch_name": "arm64",
+                "bits": 64,
+                "image_base": "0x100000000",
+                "file_size": 4096,
+                "sections": [
+                    {{"name": "__TEXT,__text", "va": "0x100001000", "vsize": 256, "raw_size": 256, "file_offset": "0x1000", "exec": True, "read": True, "write": False}},
+                ],
+            }}), flush=True)
+        elif op == "list":
+            print(json.dumps({{
+                "ok": True,
+                "functions": [
+                    {{"addr": "0x100001000", "name": "_main", "origin": "U", "size": 32}},
+                    {{"addr": "0x100003ed4", "name": "sub_100003ed4", "origin": "T", "size": 12}},
+                ],
+            }}), flush=True)
+        elif op == "exports":
+            print(json.dumps({{"ok": True, "exports": []}}), flush=True)
+        elif op == "xrefs":
+            addr = (cmd.get("addr") or "").lower()
+            with open({str(rpc_log)!r}, "a") as lf:
+                lf.write(addr + "\\n")
+            if addr == "0x100003ed4":
+                print(json.dumps({{
+                    "ok": True,
+                    "callers": [{{"call_site": "0x100001008", "caller_addr": "0x100001000"}}],
+                }}), flush=True)
+            else:
+                print(json.dumps({{"ok": True, "callers": []}}), flush=True)
+        else:
+            print(json.dumps({{"ok": False}}), flush=True)
+"""
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    sample = tmp_path / "sample.macho"
+    sample.write_bytes(b"\x00" * 0x1200)
+
+    backend = GenericBackend(binary_path=str(sample), backend_bin=str(script))
+    try:
+        assert 0 not in backend._iat_slot_addrs
+        assert backend.get_address_for_name("_printf") == Address(0x100003ED4)
+        imports = [(addr.value, name, lib) for addr, name, lib in backend.get_imports()]
+        assert imports == [(0x100003ED4, "stub._printf", "stub")]
+        xrefs = list(backend.get_xrefs_to(Address(0x100003ED4)))
+        assert any(x.source.value == 0x100001008 and x.type == XrefType.CALL for x in xrefs)
+        queried = rpc_log.read_text().splitlines()
+        assert "0x0" not in queried
+    finally:
+        backend.close()
