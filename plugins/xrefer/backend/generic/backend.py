@@ -189,13 +189,59 @@ def _split_top_level_operands(op_str: str) -> list[str]:
     return parts
 
 
-def _parse_operand(tok: str) -> Operand:
+_PC_REL_MEM_RE = re.compile(
+    r"\[\s*(?:rip|eip)(?:\s*([+-])\s*(0x[0-9a-fA-F]+|[0-9a-fA-F]+h|[0-9]+))?\s*\]",
+    re.IGNORECASE,
+)
+_ABS_MEM_RE = re.compile(
+    r"(?<![gf]s:)\[\s*(0x[0-9a-fA-F]+|[0-9a-fA-F]+h)\s*\]",
+    re.IGNORECASE,
+)
+_HEX_BYTES_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _parse_int_literal(num_str: str) -> int | None:
+    clean = num_str.strip()
+    if clean.lower().endswith("h"):
+        try:
+            return int(clean[:-1], 16)
+        except ValueError:
+            return None
+    base = 16 if clean.lower().startswith("0x") else 10
+    try:
+        return int(clean, base)
+    except ValueError:
+        return None
+
+
+def _parse_memory_operand_value(tok: str, insn_va: int | None, insn_size: int | None) -> Address | None:
+    pc_match = _PC_REL_MEM_RE.search(tok)
+    if pc_match:
+        if insn_va is None or insn_size is None:
+            return None
+        sign = pc_match.group(1)
+        num_str = pc_match.group(2)
+        if not num_str:
+            disp = 0
+        else:
+            disp_abs = _parse_int_literal(num_str)
+            if disp_abs is None:
+                return None
+            disp = -disp_abs if sign == "-" else disp_abs
+        target = insn_va + insn_size + disp
+        return Address(target) if target >= 0 else None
+
+    abs_match = _ABS_MEM_RE.search(tok)
+    if abs_match:
+        addr = _parse_int_literal(abs_match.group(1))
+        return Address(addr) if addr is not None and addr >= 0 else None
+    return None
+
+
+def _parse_operand(tok: str, insn_va: int | None = None, insn_size: int | None = None) -> Operand:
     tok = tok.strip()
     if _MEM_BRACKET_RE.search(tok):
-        val = None
-        match = _IMM_VALUE_RE.search(tok)
-        if match:
-            val = Address(int(match.group(0), 16))
+        val = _parse_memory_operand_value(tok, insn_va, insn_size)
         return Operand(OperandType.MEMORY, tok, val)
     if _HEX_TOKEN_RE.match(tok):
         clean = tok[:-1] if tok.endswith("h") else tok
@@ -730,28 +776,54 @@ class GenericBackend(BackEnd):
                     _record(site_va, XrefType.CALL)
 
     @staticmethod
+    def _insn_byte_size_from_hex(hex_str: Any) -> int | None:
+        if not isinstance(hex_str, str) or not hex_str:
+            return None
+        clean = "".join(hex_str.split())
+        if len(clean) >= 2 and len(clean) % 2 == 0 and all(c in _HEX_BYTES_CHARS for c in clean):
+            return len(clean) // 2
+        return None
+
+    @staticmethod
     def _parse_disasm_insns(resp: dict[str, Any]) -> list[Instruction]:
         parsed: list[Instruction] = []
         structured = resp.get("insns")
         if isinstance(structured, list):
-            for row in structured:
+            for idx, row in enumerate(structured):
                 va = _parse_hex(row.get("va") or row.get("addr"))
                 if va is None:
                     continue
+                row_size = row.get("size")
+                insn_size: int | None = row_size if isinstance(row_size, int) and row_size > 0 else None
+                if insn_size is None:
+                    insn_size = GenericBackend._insn_byte_size_from_hex(row.get("bytes"))
+                if insn_size is None and idx + 1 < len(structured):
+                    next_va = _parse_hex(structured[idx + 1].get("va") or structured[idx + 1].get("addr"))
+                    if next_va is not None and 0 < next_va - va <= 15:
+                        insn_size = next_va - va
                 mnem = str(row.get("mnemonic") or "")
                 op_raw = str(row.get("operands") or "")
-                ops = tuple(_parse_operand(tok) for tok in _split_top_level_operands(op_raw))
+                ops = tuple(_parse_operand(tok, insn_va=va, insn_size=insn_size) for tok in _split_top_level_operands(op_raw))
                 parsed.append(Instruction(Address(va), mnem, ops, f"{mnem} {op_raw}".strip()))
             return parsed
 
+        text_rows: list[tuple[int, int | None, str, str]] = []
         for line in str(resp.get("disasm") or "").splitlines():
             match = _DISASM_LINE_RE.match(line)
             if not match:
                 continue
             va = int(match.group(1), 16)
+            insn_size = GenericBackend._insn_byte_size_from_hex(match.group(2))
             mnem = match.group(3)
             op_raw = (match.group(4) or "").split(";", 1)[0].strip()
-            ops = tuple(_parse_operand(tok) for tok in _split_top_level_operands(op_raw))
+            text_rows.append((va, insn_size, mnem, op_raw))
+
+        for idx, (va, insn_size, mnem, op_raw) in enumerate(text_rows):
+            if insn_size is None and idx + 1 < len(text_rows):
+                delta = text_rows[idx + 1][0] - va
+                if 0 < delta <= 15:
+                    insn_size = delta
+            ops = tuple(_parse_operand(tok, insn_va=va, insn_size=insn_size) for tok in _split_top_level_operands(op_raw))
             parsed.append(Instruction(Address(va), mnem, ops, f"{mnem} {op_raw}".strip()))
         return parsed
 

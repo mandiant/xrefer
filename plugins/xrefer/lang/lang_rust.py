@@ -16,9 +16,10 @@ import re
 import typing
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
+
 from tabulate import tabulate
-from xrefer.backend.base import Instruction
 from xrefer.backend import Address, FunctionType, OperandType, Section, XrefType
+from xrefer.backend.base import Instruction
 from xrefer.core.helpers import filter_null_string, log, normalize_path
 from xrefer.lang.lang_base import LanguageBase
 from xrefer.lang.lang_default import LangDefault
@@ -222,8 +223,9 @@ class RustStringParser:
 
             # Process instructions for string references
             for bb in fn.basic_blocks:
-                for ins in self.backend.instructions(bb.start, bb.end):  # TODO: This is ugly. Fix design in backend/.
-                    inst = self.backend.disassemble(ins)
+                bb_addrs = list(self.backend.instructions(bb.start, bb.end))
+                bb_disasm = [self.backend.disassemble(ins) for ins in bb_addrs]
+                for ins_idx, (ins, inst) in enumerate(zip(bb_addrs, bb_disasm, strict=True)):
                     # Only care about lea/mov instructions
                     if inst.mnemonic not in ("lea", "mov"):
                         continue
@@ -251,21 +253,25 @@ class RustStringParser:
                         self._update_existing_string(strings[ea_candidate], ins.value)
                         continue
 
-                    # Look ahead for length in next instructions
+                    # Look around within basic block (up to 4 insns forward then backward, bounded by calls)
                     len_found = False
                     len_candidate = 0
-                    curr_addr = ins.value
-
-                    for cnt, j in enumerate(self.backend.instructions(curr_addr + 1, curr_addr + 20)):  # TODO: Look at next 20 bytes max (design issue. 2 ins -> 20 bytes heuristics. )
-                        # just 2 ins
-                        if cnt >= 2:
-                            break
-                        inst2 = self.backend.disassemble(j)
-                        if inst2.mnemonic == "mov":
-                            if inst2.operands and inst2.operands[1].value and inst2.operands[1].type == OperandType.IMMEDIATE:
-                                len_candidate = inst2.operands[1].value
-                                len_found = True
+                    for step_dir in (1, -1):
+                        for dist in range(1, 5):
+                            nbr_idx = ins_idx + step_dir * dist
+                            if nbr_idx < 0 or nbr_idx >= len(bb_disasm):
                                 break
+                            inst2 = bb_disasm[nbr_idx]
+                            if inst2.mnemonic in ("call", "bl", "blr"):
+                                break
+                            if inst2.mnemonic == "mov" and len(inst2.operands) >= 2 and inst2.operands[1].type == OperandType.IMMEDIATE and inst2.operands[1].value is not None:
+                                cand_len = int(inst2.operands[1].value)
+                                if cand_len > 0:
+                                    len_candidate = cand_len
+                                    len_found = True
+                                    break
+                        if len_found:
+                            break
 
                     if not len_found or not (0 < len_candidate <= 0x200):
                         continue
@@ -625,19 +631,44 @@ class LangRust(LanguageBase):
 
         if not createthread_addr:
             return result
-        first_ref = next(iter(self.backend.get_xrefs_to(createthread_addr)), None)
-        if not first_ref: return result  # This gives us the `CreateThread` from imported ones
-        first_ref = next(iter(self.backend.get_xrefs_to(first_ref.source)), None)
-        if not first_ref: return result
-
-        # Get the function containing the CreateThread call
-        wrapper_func = self.backend.get_function_at(first_ref.source)
-        if not wrapper_func:
+        wrapper_funcs = []
+        seen_wrapper_starts = set()
+        for ref in self.backend.get_xrefs_to(createthread_addr):
+            if ref is None:
+                continue
+            src_fn = self.backend.get_function_at(ref.source)
+            is_thunk = False
+            if src_fn is not None:
+                if getattr(src_fn, "is_thunk", False):
+                    is_thunk = True
+                else:
+                    bbs = list(src_fn.basic_blocks)
+                    if len(bbs) == 1:
+                        is_thunk = len(list(self.backend.instructions(bbs[0].start, bbs[0].end))) <= 2
+            if src_fn is not None and not is_thunk:
+                if src_fn.start not in seen_wrapper_starts:
+                    seen_wrapper_starts.add(src_fn.start)
+                    wrapper_funcs.append(src_fn)
+                continue
+            hop_targets = [ref.source]
+            if src_fn is not None and src_fn.start != ref.source:
+                hop_targets.insert(0, src_fn.start)
+            for hop_addr in hop_targets:
+                for hop2 in self.backend.get_xrefs_to(hop_addr):
+                    if hop2 is None:
+                        continue
+                    wrapper_fn = self.backend.get_function_at(hop2.source)
+                    if wrapper_fn is not None and wrapper_fn.start not in seen_wrapper_starts:
+                        seen_wrapper_starts.add(wrapper_fn.start)
+                        wrapper_funcs.append(wrapper_fn)
+        if not wrapper_funcs:
             return result
-        # Rename Rust's thread creation function
-        wrapper_func.name = "mw_createthread"
+        # Rename Rust's thread creation function(s)
+        for wrapper_func in wrapper_funcs:
+            wrapper_func.name = "mw_createthread"
+        wrapper_xrefs = [xref for wrapper_func in wrapper_funcs for xref in self.backend.get_xrefs_to(wrapper_func.start)]
         # Find all calls to Rust's thread creation function
-        for xref in self.backend.get_xrefs_to(wrapper_func.start):
+        for xref in wrapper_xrefs:
             # Check if reference is a call
             if xref.type == XrefType.CALL:
                 ref = xref.source
@@ -648,7 +679,8 @@ class LangRust(LanguageBase):
                 if caller_fn is None:
                     continue  # ghidra(sha256:a9d6789ecb90346d5cef1818b2d9d4ecbcb2f4458d739414e77607f1ac554ab6)
                 caller_bb = [bb for bb in caller_fn.basic_blocks if bb.contains(_ref)]
-                assert len(caller_bb) == 1, "There are cases where #bb>=2, but ignore for now. open issue when this is the case"
+                if not caller_bb:
+                    continue
                 ins = list(self.backend.instructions(caller_bb[0].start, _ref))
                 for prev_ea in reversed(ins[-10:]):
                     _ref = prev_ea
