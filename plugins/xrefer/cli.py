@@ -11,7 +11,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Literal
 
-BACKEND = Literal["ida", "binaryninja", "ghidra"]
+BACKEND = Literal["ida", "binaryninja", "ghidra", "generic"]
 
 
 class BackendNotAvailableError(Exception):
@@ -24,6 +24,10 @@ def detect_available_backends() -> list[str]:
     for spec, name in [("idapro", "ida"), ("binaryninja", "binaryninja"), ("pyghidra", "ghidra")]:
         if find_spec(spec) is not None:
             backends.append(name)
+    from xrefer.backend.generic.backend import _resolve_backend_binary
+
+    if _resolve_backend_binary() is not None:
+        backends.append("generic")
     return backends
 
 
@@ -198,6 +202,64 @@ def analysis_ghidra(_filepath: Path, modules: dict[str, Any] | None = None, *, x
     xrefer_obj = XRefer(**params)  # This automatically calls load_analysis() when auto_analyze=True
     _print_completion_summary(xrefer_obj)
     return xrefer_obj
+
+
+def setup_generic_backend(backend_bin: str | None = None):
+    """Set up generic stdio JSONL / CLI backend requirements."""
+    from xrefer.backend.generic.backend import _resolve_backend_binary
+
+    resolved_bin = _resolve_backend_binary(backend_bin)
+    if not resolved_bin:
+        raise BackendNotAvailableError(
+            "Generic backend not available: pass --backend-bin or set XREFER_GENERIC_BIN / XREFER_BACKEND_BIN."
+        )
+
+    import xrefer.backend as backend_module
+    from xrefer.backend.factory import BackendManager
+
+    backend_module.Backend = None
+    return {"backend_bin": resolved_bin, "backend_module": backend_module, "BackendManager": BackendManager}
+
+
+def _analyze_generic(
+    file_path: Path,
+    auto_analysis: bool = True,
+    save_changes: bool = False,
+    force_analysis: bool = False,
+    *,
+    backend_bin: str | None = None,
+    disasm_mode: str | None = None,
+    xrefer_kwargs: dict[str, Any] | None = None,
+):
+    """Analyze with generic external CLI / JSONL backend."""
+    del auto_analysis, save_changes
+    modules = setup_generic_backend(backend_bin)
+    cleanup_previous_analysis(file_path, "generic", force_analysis)
+    backend_module = modules["backend_module"]
+    bm = backend_module.backend_manager
+
+    backend_kwargs: dict[str, Any] = {
+        "binary_path": str(file_path),
+        "backend_bin": modules["backend_bin"],
+    }
+    if disasm_mode:
+        backend_kwargs["disasm_mode"] = disasm_mode
+    backend = bm.create_backend("generic", **backend_kwargs)
+    bm.set_active_backend(backend)
+    backend_module.Backend = backend
+    try:
+        from xrefer.core.analyzer import XRefer
+
+        params: dict[str, Any] = {"auto_analyze": True}
+        if xrefer_kwargs:
+            params.update(xrefer_kwargs)
+        xrefer_obj = XRefer(**params)
+        _print_completion_summary(xrefer_obj)
+        return xrefer_obj
+    finally:
+        bm.set_active_backend(None)
+        backend_module.Backend = None
+        backend.close()
 
 
 def _analyze_ida(
@@ -475,10 +537,18 @@ def build_settings_overrides(args: argparse.Namespace) -> dict[str, Any]:
 def cli():
     """Command line interface."""
     available_backends = detect_available_backends()
+    backend_choices = list(dict.fromkeys([*available_backends, "generic"]))
 
     parser = argparse.ArgumentParser(description="Unified XRefer CLI for multiple backends", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     parser.add_argument("file", type=Path, help="Path to the file to analyze")
-    parser.add_argument("--backend", choices=available_backends, required=True, help=f"Analysis backend to use (available: {', '.join(available_backends)})")
+    parser.add_argument("--backend", choices=backend_choices, required=True, help=f"Analysis backend to use (detected: {', '.join(available_backends) or 'none'}; 'generic' requires --backend-bin or XREFER_GENERIC_BIN)")
+    parser.add_argument("--backend-bin", help="Executable path for the 'generic' stdio JSONL / CLI backend (overrides XREFER_GENERIC_BIN).")
+    parser.add_argument(
+        "--backend-xref-mode",
+        choices=["full", "xref_sites"],
+        default=None,
+        help="Disassembly strategy for 'generic' backend ('full' disassembles functions; 'xref_sites' iterates xref-bearing sites only).",
+    )
     parser.add_argument("--save", action="store_true", help="Save changes to database/project")
     parser.add_argument(
         "--auto-analysis",
@@ -569,8 +639,8 @@ def cli():
 
     args = parser.parse_args()
 
-    if not available_backends:
-        print("[x] Error: No analysis backends available. Please install IDA Pro, Binary Ninja, or Ghidra.")
+    if not available_backends and args.backend != "generic":
+        print("[x] Error: No analysis backends available. Please install IDA Pro, Binary Ninja, or Ghidra, or pass --backend generic --backend-bin <path>.")
         sys.exit(1)
 
     file_path = args.file.resolve()
@@ -656,6 +726,16 @@ def cli():
                     file=sys.stderr,
                 )
                 analysis_result = _analyze_ghidra(file_path, args.auto_analysis, args.save, args.force, xrefer_kwargs=xrefer_kwargs)
+            elif args.backend == "generic":
+                analysis_result = _analyze_generic(
+                    file_path,
+                    args.auto_analysis,
+                    args.save,
+                    args.force,
+                    backend_bin=args.backend_bin,
+                    disasm_mode=args.backend_xref_mode,
+                    xrefer_kwargs=xrefer_kwargs,
+                )
             else:
                 print(f"[x] Error: Unknown backend: {args.backend}")
                 sys.exit(1)

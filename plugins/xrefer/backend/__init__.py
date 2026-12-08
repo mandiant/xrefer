@@ -21,26 +21,38 @@ def _ensure_backend_initialized():
         active_backend = backend_manager.get_active_backend()
         Backend = active_backend if active_backend is not None else get_backend()
 
-        # Import appropriate classes based on detected backend
-        available = list_available_backends()
-        if "ida" in available:
+        target_name = getattr(Backend, "name", None)
+        if not target_name:
+            available = list_available_backends()
+            for candidate in ("ida", "binaryninja", "ghidra", "generic"):
+                if candidate in available:
+                    target_name = candidate
+                    break
+
+        if target_name == "ida":
             from .ida.backend import IDAFunction as Function
             from .ida.backend import IDASection as Section
             from .ida.backend import IDAString as String
             from .ida.backend import IDAXref as Xref
             from .utils import _dump_indirect_calls_ida as get_indirect_calls
-        elif "binaryninja" in available:
+        elif target_name == "binaryninja":
             from .binaryninja.backend import BinaryNinjaFunction as Function
             from .binaryninja.backend import BinaryNinjaSection as Section
             from .binaryninja.backend import BinaryNinjaString as String
             from .binaryninja.backend import BinaryNinjaXref as Xref
             from .utils import _dump_indirect_calls_bn as get_indirect_calls
-        elif "ghidra" in available:
+        elif target_name == "ghidra":
             from .ghidra.backend import GhidraFunction as Function
             from .ghidra.backend import GhidraSection as Section
             from .ghidra.backend import GhidraString as String
             from .ghidra.backend import GhidraXref as Xref
             from .utils import _dump_indirect_calls_ghidra as get_indirect_calls
+        elif target_name == "generic":
+            from .generic.backend import GenericFunction as Function
+            from .generic.backend import GenericSection as Section
+            from .generic.backend import GenericString as String
+            from .generic.backend import GenericXref as Xref
+            from .utils import _dump_indirect_calls_generic as get_indirect_calls
         else:
             raise BackendError("No supported backend found")
 

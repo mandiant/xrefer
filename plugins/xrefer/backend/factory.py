@@ -83,6 +83,26 @@ class GhidraBackendFactory(BackendFactory):
         return GhidraBackend(program=program)
 
 
+class GenericBackendFactory(BackendFactory):
+    """Factory for generic stdio JSONL / CLI backend."""
+
+    @property
+    def name(self) -> str:
+        return "Generic"
+
+    def is_available(self, backend_bin: str | None = None) -> bool:
+        from .generic.backend import _resolve_backend_binary
+
+        return _resolve_backend_binary(backend_bin) is not None
+
+    def create_backend(self, binary_path=None, backend_bin=None, **kwargs) -> BackEnd:
+        if not binary_path:
+            raise BackendError("Generic backend requires 'binary_path' parameter")
+        from .generic.backend import GenericBackend
+
+        return GenericBackend(binary_path=binary_path, backend_bin=backend_bin, **kwargs)
+
+
 class BackendManager:
     """Manages available backends and provides unified access."""
 
@@ -91,6 +111,7 @@ class BackendManager:
             "ida": IDABackendFactory(),
             "binaryninja": BinaryNinjaBackendFactory(),
             "ghidra": GhidraBackendFactory(),
+            "generic": GenericBackendFactory(),
         }
         self._active_backend: Optional[BackEnd] = None
 
@@ -117,7 +138,12 @@ class BackendManager:
                 raise BackendError(f"Unknown backend: {backend_id}")
 
             factory = self._factories[backend_id]
-            if not factory.is_available():
+            available = (
+                factory.is_available(backend_bin=kwargs.get("backend_bin"))
+                if backend_id == "generic"
+                else factory.is_available()
+            )
+            if not available:
                 raise BackendError(f"Backend '{factory.name}' is not available")
 
             return factory.create_backend(**kwargs)

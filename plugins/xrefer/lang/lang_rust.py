@@ -29,7 +29,7 @@ if typing.TYPE_CHECKING:
 
 STATIC_DATA_SECTIONS: Tuple[str, ...] = (".rdata", ".data.rel.ro", ".rodata", ".data")
 ADDRESS_TOKEN_RE = re.compile(r"(?:0x)?[0-9A-Fa-f]{5,}")
-PLACEHOLDER_PREFIXES = ("sub_", "fun_", "lab_", "nullsub_", "thunk_")
+PLACEHOLDER_PREFIXES = ("sub_", "fun_", "func_", "lab_", "nullsub_", "thunk_")
 
 
 def operand_address(inst: Instruction, operand_index: int) -> Optional[int]:
@@ -596,7 +596,7 @@ class LangRust(LanguageBase):
                 if not fn:
                     continue
 
-                placeholder_prefixes = ("fun_", "sub_", "entry", "nullsub_", "se_func")
+                placeholder_prefixes = ("fun_", "func_", "sub_", "entry", "nullsub_", "se_func")
                 if fn.name.lower().startswith(placeholder_prefixes):
                     fn.name = "rust_main"
                 return
@@ -782,7 +782,7 @@ class LangRust(LanguageBase):
 
             # # only rename default function labels
             if not any(
-                fn.name.startswith(x) for x in ("sub_", "FUN_")
+                fn.name.startswith(x) for x in ("sub_", "FUN_", "func_")
             ):  # TODO: limit the logic depending on the backend. In practice, no one manually names a function like FUN_addr, so just ignore for now.
                 # TODO: expose property in backend/ to detect if auto-named
                 log(f"Renaming skipped: {fn.name}")
