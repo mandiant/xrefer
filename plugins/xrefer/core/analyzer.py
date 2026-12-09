@@ -627,7 +627,7 @@ class XRefer:
                             # Skip references pointing within the same function
                             if any(cs <= target < ce for cs, ce in ranges):
                                 continue
-                            self._record_caller_xref(start, ref)
+                            self._record_caller_xref(start, int(ref.source), target)
             else:
                 # Backend can't enumerate chunks — original per-block walk
                 # with per-ref containment.
@@ -638,18 +638,24 @@ class XRefer:
                             # Check if the reference points within the same function
                             if Address(ref.target) in func:
                                 continue
-                            self._record_caller_xref(start, ref)
+                            self._record_caller_xref(start, int(ref.source), int(ref.target))
 
-    def _record_caller_xref(self, start: int, ref) -> None:
+    def _record_caller_xref(self, start: int, ref_source, ref_target: int | None = None) -> None:
         """Record one outgoing reference into caller_xrefs_cache."""
+        if ref_target is None:
+            src = int(ref_source.source)
+            tgt = int(ref_source.target)
+        else:
+            src = ref_source
+            tgt = ref_target
         if start not in self.caller_xrefs_cache:
             # function A -> function B call locations
-            self.caller_xrefs_cache[start] = {ref.target: {ref.source}}
+            self.caller_xrefs_cache[start] = {tgt: {src}}
         else:
             try:
-                self.caller_xrefs_cache[start][ref.target].add(ref.source)
+                self.caller_xrefs_cache[start][tgt].add(src)
             except KeyError:
-                self.caller_xrefs_cache[start][ref.target] = {ref.source}
+                self.caller_xrefs_cache[start][tgt] = {src}
 
     def get_user_xrefs(self, user_xrefs_path: str) -> List[Tuple[int, int]]:
         _xrefs = []
@@ -3361,15 +3367,14 @@ class XRefer:
             List[List[int]]: A list of call paths between the initial and final functions.
         """
         all_paths: List[List[int]] = []
-        seen_paths: Set[Tuple[int, ...]] = set()
-        path_buffer = deque([[final]])
+        path_buffer = deque([(final,)])
+        len_all = 0
+        len_buf = 1
+        pop = path_buffer.popleft
+        push = path_buffer.append
+        adj: Dict[int, Tuple[int, ...]] = {}
+        allow_or_init = (allowed | {initial}) if allowed is not None else None
         steps = 0
-
-        def record_path(path: List[int]) -> None:
-            key = tuple(path)
-            if key not in seen_paths:
-                seen_paths.add(key)
-                all_paths.append(path)
 
         # NOTE: progress is logged by the caller
         # (generate_all_simple_call_paths_for_ep) with a clean function name and
@@ -3377,26 +3382,39 @@ class XRefer:
         # popup shows one tidy "Building call paths [i/total] :: ep -> leaf" line
         # per leaf instead of flickering through Function() reprs + per-pair
         # "Found N / No path" noise (the latter is redundant with the footer).
-        while path_buffer and len(all_paths) < max_limit and len(path_buffer) < max_limit:
+        while len_buf and len_all < max_limit and len_buf < max_limit:
             # A single pathological leaf can grind for a long time; honor
             # Cancel from inside the BFS too, not just between leaves.
             steps += 1
             if steps & 0x3FF == 0 and check_cancelled():
                 raise AnalysisCancelled("path building cancelled")
 
-            current_path = path_buffer.popleft()
+            current_path = pop()
+            len_buf -= 1
             target = current_path[-1]
-            # The shared set from preds is only iterated, never mutated.
-            for ref in preds.get(target, ()):
+            # Cache deduplicated tuple adjacency once per node so repeated
+            # expansion avoids creating temporary iterator/filter objects and
+            # guarantees path uniqueness without a global seen_paths set.
+            refs = adj.get(target)
+            if refs is None:
+                raw = preds.get(target, ())
+                if allow_or_init is not None:
+                    refs = tuple(dict.fromkeys(r for r in raw if r in allow_or_init))
+                else:
+                    refs = tuple(dict.fromkeys(raw))
+                adj[target] = refs
+            for ref in refs:
                 if ref in current_path:
                     continue
                 if ref == initial:
                     # Completion is checked before the pruning filter so the
                     # allowed set can only ever skip dead expansion, never a
                     # finished path.
-                    record_path((current_path + [ref])[::-1])
+                    all_paths.append([ref, *current_path[::-1]])
+                    len_all += 1
                 elif allowed is None or ref in allowed:
-                    path_buffer.append(current_path + [ref])
+                    push(current_path + (ref,))
+                    len_buf += 1
 
         return all_paths
 
