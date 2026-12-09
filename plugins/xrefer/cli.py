@@ -4,12 +4,16 @@ Unified XRefer CLI backed by the packaged xrefer module.
 """
 
 import argparse
-import sys
-import traceback
 import json
+import os
+import sys
+import threading
+import traceback
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Literal
+
+from xrefer.core.settings import deep_merge_settings
 
 BACKEND = Literal["ida", "binaryninja", "ghidra", "generic"]
 
@@ -404,29 +408,82 @@ def parse_entry_point(value: str) -> int:
     return ep
 
 
-def maybe_prompt_for_llm_settings(settings_path: Path, cli_api_key: str | None = None, llm_disabled: bool = False) -> None:
-    # Nothing to prompt for if the user disabled the LLM or already supplied a
-    # key on the command line.
-    if llm_disabled or cli_api_key:
-        return
+_PROVIDER_ENV_FAST_PATHS: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
+    ("vertex_ai/", (("VERTEXAI_PROJECT", "VERTEXAI_LOCATION"),)),
+    ("gemini/", (("GEMINI_API_KEY",), ("GOOGLE_API_KEY",))),
+    ("openai/", (("OPENAI_API_KEY",),)),
+    ("anthropic/", (("ANTHROPIC_API_KEY",),)),
+)
+
+
+def _fast_env_provider_present(model_id: str) -> bool | None:
+    """Check standard provider env vars without importing litellm.
+
+    Returns ``True`` when a known provider's required environment variables are
+    already populated, or ``None`` to fall back to ``litellm.validate_environment``.
+    """
+    for prefix, key_groups in _PROVIDER_ENV_FAST_PATHS:
+        if model_id.startswith(prefix):
+            for group in key_groups:
+                if all(os.getenv(k) for k in group):
+                    return True
+            return None
+    return None
+
+
+def _start_llm_preload_async() -> threading.Thread | None:
+    """Preload heavy DSPy/LiteLLM imports in parallel with backend startup."""
+    if os.getenv("XREFER_PRELOAD_LLM", "1") == "0":
+        return None
+
+    def _preload() -> None:
+        try:
+            import dspy  # noqa: F401
+            import litellm  # noqa: F401
+            from xrefer.llm import processor as _proc  # noqa: F401
+        except Exception:
+            pass
+
+    thread = threading.Thread(target=_preload, daemon=True)
+    thread.start()
+    return thread
+
+
+def maybe_prompt_for_llm_settings(
+    settings_path: Path,
+    cli_api_key: str | None = None,
+    llm_disabled: bool = False,
+    cli_overrides: dict[str, Any] | None = None,
+) -> bool:
+    """Validate/prompt LLM settings after applying CLI overrides.
+
+    Returns ``True`` when LLM lookups are configured and active for this run.
+    """
+    # Nothing to prompt for if the user disabled the LLM.
+    if llm_disabled:
+        return False
     settings = _load_llm_settings(settings_path)
+    if cli_overrides:
+        deep_merge_settings(settings, cli_overrides)
     if not settings.get("llm_lookups", True):
-        return
+        return False
+    if cli_api_key:
+        return True
 
     missing = _missing_llm_fields(settings)
     if not missing:
-        return
+        return True
 
     print(f"[!] LLM lookups are enabled but missing: {', '.join(missing)}.")
     if not sys.stdin.isatty():
         print("[!] Running without LLM for this invocation. Re-run in a TTY to enter your API key.")
-        return
+        return False
 
     print("Do you want to configure LLM access now? (y/N): ", end="")
     choice = input().strip().lower()
     if choice not in {"y", "yes"}:
         print("[!] Continuing without LLM for this run. Configure later by editing the settings file.")
-        return
+        return False
 
     model_prompt = f"Enter model id [{settings['llm_model_id']}]: "
     model_id = input(model_prompt).strip() or settings["llm_model_id"]
@@ -434,7 +491,7 @@ def maybe_prompt_for_llm_settings(settings_path: Path, cli_api_key: str | None =
     api_key = input("Enter API key (leave empty to cancel): ").strip()
     if not api_key:
         print("[!] No API key provided. Continuing without LLM for this run.")
-        return
+        return False
 
     settings["api_key"] = api_key
     settings["llm_model_id"] = model_id
@@ -447,6 +504,8 @@ def maybe_prompt_for_llm_settings(settings_path: Path, cli_api_key: str | None =
     except Exception as exc:
         print(f"[!] Warning: Failed to save settings to {settings_path}: {exc}")
         print("[!] Continuing without LLM for this run.")
+        return False
+    return True
 
 
 def _load_llm_settings(settings_path: Path) -> dict[str, Any]:
@@ -464,6 +523,9 @@ def _env_has_provider_key(model_id: str) -> bool:
     (the provider-standard vars: GEMINI_API_KEY, OPENAI_API_KEY, etc.)."""
     if not model_id:
         return False
+    fast = _fast_env_provider_present(model_id)
+    if fast is not None:
+        return fast
     try:
         import litellm
         return bool(litellm.validate_environment(model=model_id).get("keys_in_environment"))
@@ -648,8 +710,14 @@ def cli():
         print(f"[x] Error: File not found: {file_path}")
         sys.exit(1)
 
+    overrides = build_settings_overrides(args)
     settings_path = Path.home() / ".xrefer" / "settings.json"
-    maybe_prompt_for_llm_settings(settings_path, cli_api_key=args.api_key, llm_disabled=(args.llm is False))
+    llm_active = maybe_prompt_for_llm_settings(
+        settings_path,
+        cli_api_key=args.api_key,
+        llm_disabled=(args.llm is False),
+        cli_overrides=overrides,
+    )
 
     original_stdout = sys.stdout
     original_stderr = sys.stderr
@@ -670,7 +738,6 @@ def cli():
     if args.entry_point is not None:
         xrefer_kwargs["ep"] = args.entry_point
 
-    overrides = build_settings_overrides(args)
     if overrides:
         xrefer_kwargs["settings_overrides"] = overrides
         if args.save_settings:
@@ -709,6 +776,9 @@ def cli():
             print("[+] Persisting these settings to ~/.xrefer/settings.json")
         if args.entry_point is not None:
             print(f"[+] Entry point override: {args.entry_point:#x}")
+
+        if llm_active:
+            _start_llm_preload_async()
 
         analysis_result = None
         try:
