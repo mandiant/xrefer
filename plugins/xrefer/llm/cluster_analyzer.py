@@ -14,10 +14,12 @@
 
 from __future__ import annotations
 
-import re
-import secrets
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass
+import os
+import re
+import secrets
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Set
 
 from xrefer.core.helpers import cancellable_phase, check_cancelled, log
@@ -298,6 +300,18 @@ class ClusterAnalyzer:
         cls.current_config = config
         cls._processor = None  # Force new processor with new config
 
+    @staticmethod
+    def _should_skip_preflight(xrefer_obj: Any) -> bool:
+        """Return True when auth/connectivity preflight should be skipped."""
+        if os.getenv("XREFER_SKIP_PREFLIGHT") == "1":
+            return True
+        settings = getattr(xrefer_obj, "settings", None)
+        if isinstance(settings, dict):
+            opts = settings.get("analysis_options") or {}
+            if opts.get("skip_llm_preflight"):
+                return True
+        return False
+
     @classmethod
     def _preflight_auth(cls, processor: LLMProcessor, xrefer_obj) -> bool:
         """Settle authentication with one minimal completion before stage 1.
@@ -309,6 +323,8 @@ class ClusterAnalyzer:
         the real calls might survive. On a rejected key the failure flag
         is set (the ux dialog explains it) and nothing else is sent.
         """
+        if cls._should_skip_preflight(xrefer_obj):
+            return True
         cfg = getattr(processor, "config", None)
         model_id = (getattr(cfg, "model_id", None) if cfg else None) or ""
         api_base = (getattr(cfg, "api_base", None) if cfg else None) or None
@@ -429,6 +445,172 @@ class ClusterAnalyzer:
         except Exception:
             pass
 
+    @staticmethod
+    def _partition_cluster_ids(
+        cluster_ids: List[int],
+        batch_size: int,
+        *,
+        balanced: bool = True,
+    ) -> List[List[int]]:
+        """Partition cluster IDs into evenly balanced slices of size <= batch_size."""
+        if not cluster_ids:
+            return []
+        if not balanced or len(cluster_ids) <= batch_size:
+            return [
+                cluster_ids[pos:pos + batch_size]
+                for pos in range(0, len(cluster_ids), batch_size)
+            ]
+        batch_count = max(1, (len(cluster_ids) + batch_size - 1) // batch_size)
+        quotient, remainder = divmod(len(cluster_ids), batch_count)
+        slices: List[List[int]] = []
+        pos = 0
+        for idx in range(batch_count):
+            step = quotient + (1 if idx < remainder else 0)
+            slices.append(cluster_ids[pos:pos + step])
+            pos += step
+        return slices
+
+    @staticmethod
+    def _resolve_stage1_workers(model_id: Optional[str], total_batches: int, xrefer_obj: Any) -> int:
+        """Resolve bounded concurrency for Stage 1 cluster batches."""
+        if total_batches <= 1:
+            return 1
+        env_workers = os.getenv("XREFER_STAGE1_WORKERS", "").strip()
+        if env_workers:
+            return max(1, min(total_batches, int(env_workers)))
+        settings = getattr(xrefer_obj, "settings", None) or {}
+        opts = (settings.get("analysis_options") or {}) if isinstance(settings, dict) else {}
+        cfg_workers = opts.get("stage1_workers")
+        if cfg_workers is not None:
+            return max(1, min(total_batches, int(cfg_workers)))
+        api_base = settings.get("api_base") if isinstance(settings, dict) else None
+        from xrefer.llm.ollama import is_ollama_model
+        if is_ollama_model(model_id) or api_base:
+            return 1
+        return min(6, total_batches)
+
+    @staticmethod
+    def _opt_str(xrefer_obj: Any, env_key: str, opt_key: str) -> Optional[str]:
+        val = os.getenv(env_key, "").strip()
+        if val:
+            return val
+        settings = getattr(xrefer_obj, "settings", None)
+        if isinstance(settings, dict):
+            opt = str((settings.get("analysis_options") or {}).get(opt_key) or "").strip()
+            if opt:
+                return opt
+        return None
+
+    @classmethod
+    def _run_full_stage1_batches(
+        cls,
+        clusters: List["FunctionalCluster"],
+        xrefer_obj: Any,
+        processor: Any,
+        batch_size: int,
+        force_no_cache: bool,
+        model_id: Optional[str],
+        cache_ctx: Any,
+        cluster_count: int,
+    ) -> tuple[Dict[str, Any], bool]:
+        """Run full-corpus Stage 1 batches sequentially or in parallel worker threads."""
+        from xrefer.core.clusters import cluster_ids as _cluster_ids
+        from xrefer.core.clusters import compute_closures as _compute_closures
+
+        closures = _compute_closures(clusters)
+        total_batches = sum(
+            max(1, (len(_cluster_ids(cl)) + batch_size - 1) // batch_size) for cl in closures
+        )
+        log(f"Stage 1 (full): {cluster_count} clusters in {len(closures)} group(s); "
+            f"{total_batches} batch(es) of up to {batch_size}, full corpus sent each call")
+
+        workers = cls._resolve_stage1_workers(model_id, total_batches, xrefer_obj)
+        s1_effort = cls._opt_str(xrefer_obj, "XREFER_STAGE1_REASONING_EFFORT", "stage1_reasoning_effort")
+        extra_s1 = {"reasoning_effort": s1_effort} if s1_effort else None
+        has_tl_ctx = hasattr(processor, "thread_lm_context")
+
+        def _full_ctx(attempt: int):
+            uncached = bool(force_no_cache or attempt == 1)
+            if has_tl_ctx and (workers > 1 or extra_s1):
+                return processor.thread_lm_context(uncached=uncached, extra_kwargs=extra_s1)
+            return processor.uncached_lm() if uncached else cache_ctx()
+
+        stage1_clusters: Dict[str, Any] = {}
+        done = 0
+        batch_no = 0
+        cancelled = False
+        timer = _CallTimer()
+
+        if workers > 1 and total_batches > 1 and has_tl_ctx:
+            batch_specs: List[tuple[Set[int], str]] = []
+            for closure in closures:
+                closure_ids = sorted(_cluster_ids(closure))
+                for slice_ids in cls._partition_cluster_ids(closure_ids, batch_size, balanced=True):
+                    respond_ids = set(slice_ids)
+                    cluster_data = cls.format_cluster_data(closure, xrefer_obj, respond_for_ids=respond_ids)
+                    batch_no += 1
+                    done += len(respond_ids)
+                    log(
+                        f"Stage 1 (full): queueing batch {batch_no}/{total_batches} (workers={workers}), "
+                        f"{len(respond_ids)} cluster(s) [{done}/{cluster_count}] "
+                        f"(full corpus {_measure(cluster_data, model_id)})."
+                    )
+                    batch_specs.append((respond_ids, cluster_data))
+
+            with ThreadPoolExecutor(max_workers=min(workers, len(batch_specs))) as pool:
+                futures = [
+                    pool.submit(
+                        cls._resilient_stage1_call,
+                        processor,
+                        c_data,
+                        r_ids,
+                        xrefer_obj,
+                        _full_ctx,
+                    )
+                    for r_ids, c_data in batch_specs
+                ]
+                for fut in as_completed(futures):
+                    if check_cancelled():
+                        cancelled = True
+                    stage1_clusters.update(fut.result())
+        else:
+            for closure in closures:
+                if cancelled:
+                    break
+                closure_ids = sorted(_cluster_ids(closure))
+                for slice_ids in cls._partition_cluster_ids(closure_ids, batch_size, balanced=True):
+                    if check_cancelled():
+                        cancelled = True
+                        break
+                    respond_ids = set(slice_ids)
+                    cluster_data = cls.format_cluster_data(closure, xrefer_obj, respond_for_ids=respond_ids)
+                    batch_no += 1
+                    done += len(respond_ids)
+                    log(
+                        f"Stage 1 (full): batch {batch_no}/{total_batches}, "
+                        f"{len(respond_ids)} cluster(s) [{done}/{cluster_count}] "
+                        f"(full corpus {_measure(cluster_data, model_id)})."
+                        + timer.progress_suffix(total_batches - batch_no + 1)
+                    )
+                    with timer.measure():
+                        stage1_clusters.update(cls._resilient_stage1_call(
+                            processor, cluster_data, respond_ids, xrefer_obj, _full_ctx,
+                        ))
+
+        if not cancelled and not check_cancelled():
+            for closure in closures:
+                closure_ids = sorted(_cluster_ids(closure))
+                still_missing = set(closure_ids) - cls._stage1_ids_present(stage1_clusters)
+                if still_missing:
+                    log(f"Stage 1 (full): follow-up call for {len(still_missing)} "
+                        f"cluster(s) missed across batches: {sorted(still_missing)}")
+                    cluster_data = cls.format_cluster_data(closure, xrefer_obj, respond_for_ids=still_missing)
+                    stage1_clusters.update(cls._resilient_stage1_call(
+                        processor, cluster_data, still_missing, xrefer_obj, _full_ctx,
+                    ))
+
+        return stage1_clusters, cancelled
+
     @classmethod
     def analyze_clusters(
         cls,
@@ -472,6 +654,11 @@ class ClusterAnalyzer:
                 "force re-analyze" UI flow.
         """
         processor = cls._get_processor()
+        env_bs = os.getenv("XREFER_STAGE1_BATCH_SIZE", "").strip()
+        if env_bs:
+            batch_size = max(1, int(env_bs))
+        elif batch_size <= 0:
+            batch_size = 10
 
         cluster_count = 0
 
@@ -545,71 +732,16 @@ class ClusterAnalyzer:
                     clusters, xrefer_obj, processor, batch_size, force_no_cache, model_id,
                 )
             else:
-                # ── Full path: send the whole corpus, answer in batches ──────
-                # Each call sends the full cluster corpus (so cross-cluster context
-                # is always available) but asks the model to return analysis for only
-                # a batch_size-sized subset at a time, for per-cluster richness.
-                # Independent closures (groups) are the outer loop; for the common
-                # single-component binary there is just one. (Anything too big to fit
-                # the window is caught by the pre-flight gate before we get here.)
-                from xrefer.core.clusters import cluster_ids as _cluster_ids
-                from xrefer.core.clusters import compute_closures as _compute_closures
-
-                closures = _compute_closures(clusters)
-                total_batches = sum(
-                    max(1, (len(_cluster_ids(cl)) + batch_size - 1) // batch_size) for cl in closures
+                stage1_clusters, _ = cls._run_full_stage1_batches(
+                    clusters,
+                    xrefer_obj,
+                    processor,
+                    batch_size,
+                    force_no_cache,
+                    model_id,
+                    cache_ctx,
+                    cluster_count,
                 )
-                log(f"Stage 1 (full): {cluster_count} clusters in {len(closures)} group(s); "
-                    f"{total_batches} batch(es) of up to {batch_size}, full corpus sent each call")
-
-                def _full_ctx(attempt: int):
-                    # Attempt 0 honors the force-no-cache run setting; the
-                    # retry attempt always bypasses the cache.
-                    return processor.uncached_lm() if (force_no_cache or attempt == 1) else cache_ctx()
-
-                done = 0
-                batch_no = 0
-                cancelled = False
-                timer = _CallTimer()
-                for closure in closures:
-                    if cancelled:
-                        break
-                    closure_ids = sorted(_cluster_ids(closure))
-                    for bstart in range(0, len(closure_ids), batch_size):
-                        if check_cancelled():
-                            cancelled = True
-                            break
-                        respond_ids = set(closure_ids[bstart:bstart + batch_size])
-                        cluster_data = cls.format_cluster_data(closure, xrefer_obj, respond_for_ids=respond_ids)
-                        batch_no += 1
-                        done += len(respond_ids)
-                        log(
-                            f"Stage 1 (full): batch {batch_no}/{total_batches}, "
-                            f"{len(respond_ids)} cluster(s) [{done}/{cluster_count}] "
-                            f"(full corpus {_measure(cluster_data, model_id)})."
-                            + timer.progress_suffix(total_batches - batch_no + 1)
-                        )
-                        # Resilient: a failure on batch 9/10 used to
-                        # propagate out and discard the nine completed
-                        # batches; now it costs at most this batch.
-                        with timer.measure():
-                            stage1_clusters.update(cls._resilient_stage1_call(
-                                processor, cluster_data, respond_ids, xrefer_obj, _full_ctx,
-                            ))
-
-                    # One follow-up re-ask per closure for ids the batch
-                    # loop didn't land (rate-limited or model-dropped) —
-                    # bounded extra cost, and far cheaper than letting them
-                    # silently become stage-2 placeholders.
-                    if not cancelled and not check_cancelled():
-                        still_missing = set(closure_ids) - cls._stage1_ids_present(stage1_clusters)
-                        if still_missing:
-                            log(f"Stage 1 (full): follow-up call for {len(still_missing)} "
-                                f"cluster(s) missed across batches: {sorted(still_missing)}")
-                            cluster_data = cls.format_cluster_data(closure, xrefer_obj, respond_for_ids=still_missing)
-                            stage1_clusters.update(cls._resilient_stage1_call(
-                                processor, cluster_data, still_missing, xrefer_obj, _full_ctx,
-                            ))
 
         if not stage1_clusters:
             log("[-] Error: No cluster data received after stage 1")
@@ -670,10 +802,18 @@ class ClusterAnalyzer:
         # stage 1 succeeded. Retry once with a fresh generation; if synthesis
         # still fails, keep the stage-1 results and fall through to placeholders
         # so the run is saved and the analyst can re-synthesise later.
+        s2_effort = cls._opt_str(xrefer_obj, "XREFER_STAGE2_REASONING_EFFORT", "stage2_reasoning_effort")
         synthesis: Dict[str, Any] = {}
         for _attempt in range(2):
             try:
-                ctx = cache_ctx() if _attempt == 0 else processor.uncached_lm()
+                uncached = bool(force_no_cache or _attempt == 1)
+                if s2_effort and hasattr(processor, "thread_lm_context"):
+                    ctx = processor.thread_lm_context(
+                        uncached=uncached,
+                        extra_kwargs={"reasoning_effort": s2_effort},
+                    )
+                else:
+                    ctx = cache_ctx() if _attempt == 0 else processor.uncached_lm()
                 with ctx:
                     synthesis = dict(processor.process_items(
                         synthesis_input,
@@ -1444,6 +1584,9 @@ class ClusterAnalyzer:
             # Temporarily disable exclusions for cluster data collection
             xrefer_obj.settings["enable_exclusions"] = False
 
+            dedup_shared = os.getenv("XREFER_DEDUP_SHARED_FUNCS", "1") != "0" and summaries is None
+            seen_funcs: Set[int] = set()
+
             def format_cluster(cluster: "FunctionalCluster", depth: int = 0) -> str:
                 indent = "  " * depth
                 formatted = [f"{indent}Cluster {cluster.id}:",
@@ -1451,8 +1594,13 @@ class ClusterAnalyzer:
                              f"{indent}Root: {cluster.root_node:#x}",
                              '',
                              f"{indent}Functions:"]
-                for node in cluster.nodes:
+                for node in sorted(cluster.nodes):
                     if node not in cluster.cluster_refs:
+                        if dedup_shared and node in seen_funcs:
+                            formatted.append(f"{indent}- Function {node:#x}: [see Function {node:#x} artifacts above]")
+                            continue
+                        if dedup_shared:
+                            seen_funcs.add(node)
                         formatted.append(f"{indent}- Function {node:#x}:")
                         # Get APIs
                         if apis := xrefer_obj.get_apis_for_function(node):

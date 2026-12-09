@@ -531,6 +531,22 @@ def build_settings_overrides(args: argparse.Namespace) -> dict[str, Any]:
         paths["xrefs"] = str(Path(args.user_xrefs).resolve())
     if paths:
         overrides["paths"] = paths
+
+    analysis_opts: dict[str, Any] = {}
+    if getattr(args, "reasoning_effort", None):
+        analysis_opts["reasoning_effort"] = args.reasoning_effort
+    if getattr(args, "llm_timeout", None) is not None:
+        analysis_opts["llm_timeout_s"] = args.llm_timeout
+    if getattr(args, "stage1_workers", None) is not None:
+        analysis_opts["stage1_workers"] = args.stage1_workers
+    if getattr(args, "stage1_batch_size", None) is not None:
+        analysis_opts["cluster_batch_size"] = args.stage1_batch_size
+    if getattr(args, "skip_llm_preflight", False):
+        analysis_opts["skip_llm_preflight"] = True
+    if getattr(args, "skip_save", False):
+        analysis_opts["skip_save"] = True
+    if analysis_opts:
+        overrides["analysis_options"] = analysis_opts
     return overrides
 
 
@@ -629,6 +645,40 @@ def cli():
     settings_group.add_argument(
         "-o", "--output",
         help="Report output path (default: <binary>_report.html, or _report_data.json for --report-data-mode json).",
+    )
+    settings_group.add_argument(
+        "--reasoning-effort",
+        choices=["minimal", "low", "medium", "high"],
+        default=None,
+        help="Reasoning effort passed to hosted reasoning models (e.g. Gemini 3.7 Flash / OpenAI o-series).",
+    )
+    settings_group.add_argument(
+        "--llm-timeout",
+        type=float,
+        default=None,
+        help="Per-request timeout (seconds) for LLM API calls (default: 60s hosted, 1800s Ollama).",
+    )
+    settings_group.add_argument(
+        "--stage1-workers",
+        type=int,
+        default=None,
+        help="Max concurrent worker threads for Stage 1 cluster batches on hosted models.",
+    )
+    settings_group.add_argument(
+        "--stage1-batch-size",
+        type=int,
+        default=None,
+        help="Maximum clusters per Stage 1 LLM batch (default: 30).",
+    )
+    settings_group.add_argument(
+        "--skip-llm-preflight",
+        action="store_true",
+        help="Skip blocking internet/auth preflight probes (useful in headless cloud/ADC containers).",
+    )
+    settings_group.add_argument(
+        "--skip-save",
+        action="store_true",
+        help="Skip writing the .xrefer archive cache after analysis (useful when only exporting reports/agent maps).",
     )
     settings_group.add_argument(
         "--save-settings",

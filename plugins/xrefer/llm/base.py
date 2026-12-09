@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Optional, Tuple
@@ -49,6 +50,9 @@ class ModelConfig:
     api_key: str
     ignore_token_limit: bool = False
     api_base: Optional[str] = None
+    reasoning_effort: Optional[str] = None
+    request_timeout_s: Optional[float] = None
+    skip_preflight: bool = False
 
 
 def resolve_model_configs(settings: Dict[str, Any]) -> Tuple[ModelConfig, ModelConfig]:
@@ -74,14 +78,42 @@ def resolve_model_configs(settings: Dict[str, Any]) -> Tuple[ModelConfig, ModelC
     model_id = (settings.get("llm_model_id") or "").strip()
     api_key = settings.get("api_key", "") or ""
     api_base = (settings.get("api_base", "") or "") or None
+    analysis_opts = settings.get("analysis_options") or {}
+    reasoning_effort = (
+        str(analysis_opts.get("reasoning_effort") or os.getenv("XREFER_REASONING_EFFORT") or "").strip()
+        or None
+    )
+    raw_timeout = analysis_opts.get("llm_timeout_s")
+    if raw_timeout is None:
+        raw_timeout = os.getenv("XREFER_LLM_TIMEOUT", "").strip() or None
+    request_timeout_s = float(raw_timeout) if raw_timeout is not None else None
+    skip_preflight = bool(
+        analysis_opts.get("skip_llm_preflight") or os.getenv("XREFER_SKIP_PREFLIGHT") == "1"
+    )
 
-    heavy = ModelConfig(model_id=model_id, api_key=api_key, ignore_token_limit=True, api_base=api_base)
+    heavy = ModelConfig(
+        model_id=model_id,
+        api_key=api_key,
+        ignore_token_limit=True,
+        api_base=api_base,
+        reasoning_effort=reasoning_effort,
+        request_timeout_s=request_timeout_s,
+        skip_preflight=skip_preflight,
+    )
 
     use_light = bool(settings.get("use_light_model", False))
     light_model_id = (settings.get("light_model_id") or "").strip()
     if not (use_light and light_model_id):
         # No separate light model → categorization uses the primary model.
-        light = ModelConfig(model_id=model_id, api_key=api_key, ignore_token_limit=False, api_base=api_base)
+        light = ModelConfig(
+            model_id=model_id,
+            api_key=api_key,
+            ignore_token_limit=False,
+            api_base=api_base,
+            reasoning_effort=reasoning_effort,
+            request_timeout_s=request_timeout_s,
+            skip_preflight=skip_preflight,
+        )
         return heavy, light
 
     light_local = is_ollama_model(light_model_id)
@@ -95,7 +127,15 @@ def resolve_model_configs(settings: Dict[str, Any]) -> Tuple[ModelConfig, ModelC
     if not light_key and not light_local:
         light_key = api_key
 
-    light = ModelConfig(model_id=light_model_id, api_key=light_key, ignore_token_limit=False, api_base=light_api_base)
+    light = ModelConfig(
+        model_id=light_model_id,
+        api_key=light_key,
+        ignore_token_limit=False,
+        api_base=light_api_base,
+        reasoning_effort=reasoning_effort,
+        request_timeout_s=request_timeout_s,
+        skip_preflight=skip_preflight,
+    )
     return heavy, light
 
 
