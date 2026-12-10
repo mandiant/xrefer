@@ -26,32 +26,29 @@ class PromptType(Enum):
 
 @dataclass
 class ModelConfig:
-    """
-    Configuration for LLM model.
+    """Configuration for LLM model execution.
 
-    Temperature and reasoning-effort are deliberately NOT exposed here.
-    We let the provider's API defaults apply for both — that's the
-    calibrated configuration for hybrid reasoning models (e.g. Gemini 3
-    uses temperature=1.0 and a dynamic thinking budget by default, and
-    Google warns that setting < 1.0 can cause infinite loops and
-    degraded reasoning). The only special case is OpenAI reasoning
-    models, which require temperature=1.0 — that's enforced in
-    ``_build_lm_kwargs`` based on the model id.
+    Temperature is deliberately omitted so providers apply calibrated defaults
+    (OpenAI reasoning models enforce temperature=1.0 in ``_build_lm_kwargs``).
+    Optional ``reasoning_effort``, ``request_timeout_s``, and ``skip_preflight``
+    allow headless callers to bound latency cleanly.
 
     Attributes:
-        model_id (str): Fully qualified model identifier (e.g. "openai/gpt-4o-mini")
-        api_key (str): API key for authentication
-        ignore_token_limit (bool): Whether to ignore token limits
-        api_base (Optional[str]): Base URL for local / self-hosted models
-            (Ollama). None/empty for hosted providers; applied only to
-            ollama_* model ids by ``_build_lm_kwargs``.
+        model_id: Fully qualified model identifier (e.g. "openai/gpt-4o-mini").
+        api_key: API key for authentication.
+        ignore_token_limit: Whether to ignore token limits.
+        api_base: Base URL for local / self-hosted models (Ollama). Applied
+            only to ollama_* model ids by ``_build_lm_kwargs``.
+        reasoning_effort: Optional reasoning effort hint for hosted models.
+        request_timeout_s: Optional per-request HTTP timeout in seconds.
+        skip_preflight: Whether to bypass connectivity/auth preflight probes.
     """
     model_id: str
     api_key: str
     ignore_token_limit: bool = False
     api_base: Optional[str] = None
-    reasoning_effort: Optional[str] = None
-    request_timeout_s: Optional[float] = None
+    reasoning_effort: str | None = None
+    request_timeout_s: float | None = None
     skip_preflight: bool = False
 
 
@@ -80,7 +77,11 @@ def resolve_model_configs(settings: Dict[str, Any]) -> Tuple[ModelConfig, ModelC
     api_base = (settings.get("api_base", "") or "") or None
     analysis_opts = settings.get("analysis_options") or {}
     reasoning_effort = (
-        str(analysis_opts.get("reasoning_effort") or os.getenv("XREFER_REASONING_EFFORT") or "").strip()
+        str(
+            analysis_opts.get("reasoning_effort")
+            or os.getenv("XREFER_REASONING_EFFORT")
+            or ""
+        ).strip()
         or None
     )
     raw_timeout = analysis_opts.get("llm_timeout_s")
@@ -88,31 +89,33 @@ def resolve_model_configs(settings: Dict[str, Any]) -> Tuple[ModelConfig, ModelC
         raw_timeout = os.getenv("XREFER_LLM_TIMEOUT", "").strip() or None
     request_timeout_s = float(raw_timeout) if raw_timeout is not None else None
     skip_preflight = bool(
-        analysis_opts.get("skip_llm_preflight") or os.getenv("XREFER_SKIP_PREFLIGHT") == "1"
+        analysis_opts.get("skip_llm_preflight")
+        or os.getenv("XREFER_SKIP_PREFLIGHT") == "1"
     )
+    runtime_options: dict[str, Any] = {
+        "reasoning_effort": reasoning_effort,
+        "request_timeout_s": request_timeout_s,
+        "skip_preflight": skip_preflight,
+    }
 
     heavy = ModelConfig(
         model_id=model_id,
         api_key=api_key,
         ignore_token_limit=True,
         api_base=api_base,
-        reasoning_effort=reasoning_effort,
-        request_timeout_s=request_timeout_s,
-        skip_preflight=skip_preflight,
+        **runtime_options,
     )
 
     use_light = bool(settings.get("use_light_model", False))
     light_model_id = (settings.get("light_model_id") or "").strip()
     if not (use_light and light_model_id):
-        # No separate light model → categorization uses the primary model.
+        # No separate light model -> categorization uses the primary model.
         light = ModelConfig(
             model_id=model_id,
             api_key=api_key,
             ignore_token_limit=False,
             api_base=api_base,
-            reasoning_effort=reasoning_effort,
-            request_timeout_s=request_timeout_s,
-            skip_preflight=skip_preflight,
+            **runtime_options,
         )
         return heavy, light
 
@@ -132,9 +135,7 @@ def resolve_model_configs(settings: Dict[str, Any]) -> Tuple[ModelConfig, ModelC
         api_key=light_key,
         ignore_token_limit=False,
         api_base=light_api_base,
-        reasoning_effort=reasoning_effort,
-        request_timeout_s=request_timeout_s,
-        skip_preflight=skip_preflight,
+        **runtime_options,
     )
     return heavy, light
 

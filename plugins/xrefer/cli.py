@@ -650,19 +650,25 @@ def cli():
         "--reasoning-effort",
         choices=["minimal", "low", "medium", "high"],
         default=None,
-        help="Reasoning effort passed to hosted reasoning models (e.g. Gemini 3.7 Flash / OpenAI o-series).",
+        help=(
+            "Reasoning effort passed to hosted reasoning models "
+            "(e.g. Gemini 3.7 Flash / OpenAI o-series)."
+        ),
     )
     settings_group.add_argument(
         "--llm-timeout",
         type=float,
         default=None,
-        help="Per-request timeout (seconds) for LLM API calls (default: 60s hosted, 1800s Ollama).",
+        help=(
+            "Per-request timeout (seconds) for LLM API calls "
+            "(default: 60s hosted, 1800s Ollama)."
+        ),
     )
     settings_group.add_argument(
         "--stage1-workers",
         type=int,
         default=None,
-        help="Max concurrent worker threads for Stage 1 cluster batches on hosted models.",
+        help="Max concurrent worker threads for Stage 1 batches on hosted models.",
     )
     settings_group.add_argument(
         "--stage1-batch-size",
@@ -673,12 +679,18 @@ def cli():
     settings_group.add_argument(
         "--skip-llm-preflight",
         action="store_true",
-        help="Skip blocking internet/auth preflight probes (useful in headless cloud/ADC containers).",
+        help=(
+            "Skip blocking internet/auth preflight probes "
+            "(useful in headless containers)."
+        ),
     )
     settings_group.add_argument(
         "--skip-save",
         action="store_true",
-        help="Skip writing the .xrefer archive cache after analysis (useful when only exporting reports/agent maps).",
+        help=(
+            "Skip writing the .xrefer archive cache after analysis "
+            "(useful when exporting reports or agent maps only)."
+        ),
     )
     settings_group.add_argument(
         "--save-settings",
