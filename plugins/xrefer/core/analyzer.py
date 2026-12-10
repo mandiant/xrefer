@@ -412,7 +412,8 @@ class XRefer:
 
         log("Sifting library references...")
 
-        if self.llm_lookups and self.mode == 'full':
+        categorize_attempted = bool(self.llm_lookups and self.mode == "full")
+        if categorize_attempted:
             lib_list = [x[1] for x in self.lang.lib_refs]
             # Categorization is a nice-to-have on top of the default
             # grouping; an LLM failure (auth, connectivity, timeout — the
@@ -424,14 +425,21 @@ class XRefer:
             except Exception as err:
                 log(f"Library categorization failed ({err}) — keeping default grouping for this run")
 
+        lib_category_map = self.categories.get("libs") or {}
+        lib_category_names = self.categories.get("lib_categories") or []
         for lib_ref in self.lang.lib_refs:
-            try:
-                category_index = self.categories["libs"][lib_ref[1]]
-                category = self.categories["lib_categories"][category_index]
-                entity = (category, lib_ref[1], EntityType.LIBRARY)
-            except (KeyError, IndexError) as e:
-                log(f"Warning: Failed to categorize library {lib_ref[1]}: {e}")
-                entity = (lib_ref[3], lib_ref[1], EntityType.LIBRARY)
+            category = None
+            category_index = lib_category_map.get(lib_ref[1])
+            if category_index is not None and 0 <= category_index < len(lib_category_names):
+                category = lib_category_names[category_index]
+            if category is None:
+                if categorize_attempted:
+                    log(
+                        f"Warning: Failed to categorize library {lib_ref[1]}: "
+                        "missing category mapping"
+                    )
+                category = lib_ref[3]
+            entity = (category, lib_ref[1], EntityType.LIBRARY)
             e_index = self.set_and_get_entity_index(entity)
             self.lib_refs.append(Reference(lib_ref[0], e_index, lib_ref[2]))
 
@@ -1645,6 +1653,26 @@ class XRefer:
         assert self.clusters is not None
         assert self.cluster_analysis is not None
 
+    def _cluster_xref_types(self) -> tuple[str, ...]:
+        """Selects artifact xref categories allowed to seed clustering.
+
+        In ``--mode light`` under ``LangDefault``, ``lib_refs`` contains only
+        uncategorized compiler/CRT FLIRT symbols (``origin='L'``); skipping
+        ``"libs"`` avoids inflating clusters with CRT noise while keeping
+        ``LangRust`` crate references intact.
+        """
+        lang_id = getattr(getattr(self, "lang", None), "id", None)
+        analysis_opts = {}
+        if isinstance(getattr(self, "settings", None), dict):
+            analysis_opts = self.settings.get("analysis_options") or {}
+        if (
+            self.mode == "light"
+            and lang_id == "lang_default"
+            and not analysis_opts.get("include_libs_in_light")
+        ):
+            return ("imports", "strings", "capa")
+        return ("libs", "imports", "strings", "capa")
+
     def generate_list_of_non_excluded_functions(self) -> None:
         """
         Get set of all functions that have any non-excluded artifacts.
@@ -1653,12 +1681,13 @@ class XRefer:
             Set[int]: Set of function addresses with non-excluded artifacts
         """
         self.artifact_functions = set()
+        xref_types = self._cluster_xref_types()
 
         for func_ea, xrefs in self.global_xrefs.items():
             direct_xrefs = xrefs[self.DIRECT_XREFS]
 
             # Check each xref type for non-excluded artifacts
-            for xref_type in ("libs", "imports", "strings", "capa"):
+            for xref_type in xref_types:
                 entities = direct_xrefs[xref_type]
                 # If any entity is not excluded, include this function
                 if any(entity not in self.excluded_entities for entity in entities):
@@ -1703,13 +1732,14 @@ class XRefer:
 
             # Get all entities referenced by these functions
             entities_to_cluster = set()
+            xref_types = self._cluster_xref_types()
             for func_ea in self.artifact_functions:
                 try:
                     xrefs = self.global_xrefs[func_ea]
                     direct_xrefs = xrefs[self.DIRECT_XREFS]
 
                     # Get entity indices for each type of xref
-                    for xref_type in ("libs", "imports", "strings", "capa"):
+                    for xref_type in xref_types:
                         entities = direct_xrefs[xref_type]
                         # Add non-excluded entities
                         entities_to_cluster.update(e for e in entities if e not in self.excluded_entities)
