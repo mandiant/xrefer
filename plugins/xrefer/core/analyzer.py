@@ -1665,6 +1665,13 @@ class XRefer:
                     self.artifact_functions.add(func_ea)
                     break
 
+    def _should_persist_analysis(self) -> bool:
+        """Return False when headless persistence of the .xrefer archive is disabled."""
+        if os.getenv("XREFER_NO_SAVE") == "1":
+            return False
+        opts = self.settings.get("analysis_options") or {}
+        return not bool(opts.get("skip_save"))
+
     def cluster_all_non_excluded(self, force_no_cache: bool = False, save: bool = True) -> None:
         """
         Cluster all non-excluded artifacts and run analysis.
@@ -1717,7 +1724,7 @@ class XRefer:
             # Run cluster analysis
             log("Running cluster analysis...")
             self.analyze_clusters(entities_to_cluster, force_no_cache=force_no_cache)
-            if save:
+            if save and self._should_persist_analysis():
                 self.save_analysis()
             if self.report_data_mode in ("html", "json"):
                 if self.clusters and self.cluster_analysis:
@@ -2017,14 +2024,16 @@ class XRefer:
                 self._abandon_cancelled_run()
                 return
             self.clear_affected_graph_cache()
-            self.save_analysis()
+            if self._should_persist_analysis():
+                self.save_analysis()
         elif not self.check_required_files():
             hide_wait_box()
             return
         else:
             try:
                 self.analyze(self.mode)
-                self.save_analysis()
+                if self._should_persist_analysis():
+                    self.save_analysis()
             except AnalysisCancelled:
                 self._abandon_cancelled_run()
                 return
@@ -3248,7 +3257,8 @@ class XRefer:
             self._abandon_cancelled_run()
             return
         self.clear_affected_graph_cache()
-        self.save_analysis()
+        if self._should_persist_analysis():
+            self.save_analysis()
         log_elapsed_time("Analysis Time", start_time)
 
     def _abandon_cancelled_run(self) -> None:

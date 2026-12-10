@@ -16,8 +16,10 @@
 DSPy-native LLM processor with Pydantic validation.
 """
 
+import os
 import re
 import secrets
+import threading
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from time import monotonic
@@ -45,6 +47,10 @@ _LLM_IO_CALLBACK_REGISTERED: bool = False
 # inherently slow, so give them a generous ceiling. (Hosted models keep
 # litellm's default; their latency is bounded.)
 _OLLAMA_REQUEST_TIMEOUT_S = 1800
+# Default hosted-model HTTP request timeout (seconds). Overrides litellm's
+# 600s default so a single stalled provider call fails within ~60s and triggers
+# Stage 1's retry instead of burning the caller's entire execution budget.
+_HOSTED_REQUEST_TIMEOUT_S = 60.0
 
 # Memo for the hosted-model internet preflight. Batched runs call
 # process_items many times back-to-back, and every probe miss costs up to
@@ -202,6 +208,7 @@ class LLMProcessor:
         # so uncached_lm() can rebuild a parallel LM with cache disabled
         # for force-analyze runs without affecting the main LM.
         self._lm_kwargs: Dict[str, Any] = {}
+        self._thread_local = threading.local()
         # The DSPy adapter chosen for this model (JSONAdapter for Ollama,
         # ChatAdapter for hosted). Stored so each call can re-assert THIS
         # processor's lm+adapter via dspy.context() — see _process_single.
@@ -210,18 +217,11 @@ class LLMProcessor:
     def _build_lm_kwargs(self, config: ModelConfig) -> Dict[str, Any]:
         """Compute the dspy.LM kwargs dict from a ModelConfig.
 
-        We deliberately do NOT pass ``temperature`` or
-        ``reasoning_effort`` for non-OpenAI-reasoning models — omitting
-        them lets each provider apply its calibrated API-side default
-        (e.g. Gemini 3 uses temperature=1.0 + dynamic thinking budget,
-        which Google specifically warns should not be overridden below
-        1.0). The only special case is OpenAI reasoning models, which
-        require temperature=1.0 and DSPy enforces this on its own
-        side; we mirror that constraint here so the value is set
-        before DSPy ever sees the request.
-
-        Factored out so set_model_config and uncached_lm both produce
-        identical model configuration apart from the cache settings.
+        When ``reasoning_effort`` is omitted on ``config`` (and
+        ``XREFER_REASONING_EFFORT`` is unset), provider API defaults apply. Note
+        that on Gemini 3.x models, ``"minimal"`` disables thinking while
+        ``"none"`` may still emit full thinking tokens; ``"low"`` preserves
+        behavioral/MITRE parity while bounding thinking latency.
         """
         lm_kwargs: Dict[str, Any] = {
             "model": config.model_id,
@@ -233,6 +233,11 @@ class LLMProcessor:
         # env-based auth works for headless runs.
         if config.api_key:
             lm_kwargs["api_key"] = config.api_key
+
+        env_timeout = os.getenv("XREFER_LLM_TIMEOUT", "").strip()
+        explicit_timeout: float | None = getattr(config, "request_timeout_s", None)
+        if explicit_timeout is None and env_timeout:
+            explicit_timeout = float(env_timeout)
 
         # ── Local models via Ollama ──────────────────────────────────
         # ollama_chat/<model> + api_base. Crucially, set num_ctx to the model's
@@ -253,7 +258,9 @@ class LLMProcessor:
             # Local generations are slow; raise the request timeout well above
             # litellm's 600s default so a long cluster call isn't killed at
             # ~10m0s (see _OLLAMA_REQUEST_TIMEOUT_S).
-            lm_kwargs["timeout"] = _OLLAMA_REQUEST_TIMEOUT_S
+            lm_kwargs["timeout"] = (
+                explicit_timeout if explicit_timeout is not None else _OLLAMA_REQUEST_TIMEOUT_S
+            )
             # Disable chain-of-thought. Thinking models (e.g. Gemma) spend the
             # bulk of each call emitting reasoning tokens before the JSON, which
             # makes cluster analysis unusably slow locally — a 1-cluster call
@@ -262,6 +269,15 @@ class LLMProcessor:
             # don't support thinking.)
             lm_kwargs["think"] = False
             return lm_kwargs
+
+        lm_kwargs["timeout"] = (
+            explicit_timeout if explicit_timeout is not None else _HOSTED_REQUEST_TIMEOUT_S
+        )
+        reasoning_effort = getattr(config, "reasoning_effort", None) or (
+            os.getenv("XREFER_REASONING_EFFORT", "").strip() or None
+        )
+        if reasoning_effort:
+            lm_kwargs["reasoning_effort"] = reasoning_effort
 
         # ── Hard-constrained branch: OpenAI reasoning models ─────────
         # These models require temperature=1.0 and max_tokens >= 16000;
@@ -434,6 +450,52 @@ class LLMProcessor:
             self.lm = prior_lm
             dspy.settings.configure(lm=prior_lm)
 
+    @contextmanager
+    def thread_lm_context(
+        self,
+        *,
+        uncached: bool = False,
+        extra_kwargs: dict[str, Any] | None = None,
+    ) -> Iterator[None]:
+        """Binds a thread-local LM override without mutating global DSPy state.
+
+        Args:
+            uncached: Whether to bypass DSPy/LiteLLM cache for this scope.
+            extra_kwargs: Optional keyword overrides merged into LM kwargs.
+
+        Returns:
+            Context manager yielding inside an isolated thread-local context.
+        """
+        if self.config is None or self.lm is None:
+            yield
+            return
+
+        lm_kwargs = dict(self._lm_kwargs) if self._lm_kwargs else {"model": self.config.model_id}
+        if extra_kwargs:
+            lm_kwargs.update(extra_kwargs)
+        if uncached:
+            lm_kwargs["cache"] = False
+            lm_kwargs["cache_seed"] = secrets.randbits(64)
+
+        try:
+            new_lm = dspy.LM(**lm_kwargs)
+        except TypeError:
+            lm_kwargs.pop("cache", None)
+            new_lm = dspy.LM(**lm_kwargs)
+
+        if not hasattr(self, "_thread_local"):
+            self._thread_local = threading.local()
+        previous_thread_lm = getattr(self._thread_local, "lm", None)
+        self._thread_local.lm = new_lm
+        context_kwargs: dict[str, Any] = {"lm": new_lm}
+        if self.adapter is not None:
+            context_kwargs["adapter"] = self.adapter
+        try:
+            with dspy.context(**context_kwargs):
+                yield
+        finally:
+            self._thread_local.lm = previous_thread_lm
+
     # Session memo for validate_api_key, keyed by exact credentials. The
     # libs and imports categorization passes both probe back-to-back; one
     # real probe per configuration is enough. Class-level so the dual-model
@@ -533,8 +595,9 @@ class LLMProcessor:
         """
         try:
             ctx_kwargs: Dict[str, Any] = {}
-            if self.lm is not None:
-                ctx_kwargs["lm"] = self.lm
+            active_lm = getattr(getattr(self, "_thread_local", None), "lm", None) or self.lm
+            if active_lm is not None:
+                ctx_kwargs["lm"] = active_lm
             if self.adapter is not None:
                 ctx_kwargs["adapter"] = self.adapter
             ctx = dspy.context(**ctx_kwargs) if ctx_kwargs else nullcontext()
@@ -638,6 +701,11 @@ You can:
         """
         from xrefer.llm.ollama import DEFAULT_API_BASE, is_ollama_model, server_reachable
 
+        if (
+            os.getenv("XREFER_SKIP_PREFLIGHT") == "1"
+            or getattr(self.config, "skip_preflight", False)
+        ):
+            return
         model_id = self.config.model_id if self.config else None
         api_base = (self.config.api_base if self.config else None) or None
         if is_ollama_model(model_id):
