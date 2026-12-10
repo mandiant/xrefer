@@ -625,17 +625,17 @@ class GenericBackend(BackEnd):
         raw_exports = replies[2].get("exports", [])
         t_serve = time.perf_counter() - t0
 
-        imp_resp = replies[3]
-        str_resp = replies[4]
+        imports_reply = replies[3]
+        strings_reply = replies[4]
         fallback_procs: list[tuple[str, subprocess.Popen[str]]] = []
 
-        if imp_resp.get("ok") and isinstance(imp_resp.get("imports"), list):
-            self._raw_imports = imp_resp["imports"]
+        if imports_reply.get("ok") and isinstance(imports_reply.get("imports"), list):
+            self._raw_imports = imports_reply["imports"]
         else:
             fallback_procs.append(("imports", self._spawn_json_subcommand("imports")))
 
-        if str_resp.get("ok") and isinstance(str_resp.get("strings"), list):
-            self._raw_strings = str_resp["strings"]
+        if strings_reply.get("ok") and isinstance(strings_reply.get("strings"), list):
+            self._raw_strings = strings_reply["strings"]
         else:
             fallback_procs.append(("strings", self._spawn_json_subcommand("strings")))
 
@@ -996,7 +996,7 @@ class GenericBackend(BackEnd):
         return (self._functions[va] for va in self._func_addrs)
 
     def _rebuild_func_intervals(self) -> None:
-        """Build a sorted interval index with prefix max-ends for O(log N) containment lookups."""
+        """Builds a sorted interval index with prefix max-ends for O(log N) lookup."""
         intervals: list[tuple[int, int, GenericFunction]] = []
         zero_span: list[GenericFunction] = []
         for va in self._func_addrs:
@@ -1008,15 +1008,15 @@ class GenericBackend(BackEnd):
                         intervals.append((start, end, fn))
             else:
                 zero_span.append(fn)
-        intervals.sort(key=lambda iv: (iv[0], iv[1]))
+        intervals.sort(key=lambda interval: (interval[0], interval[1]))
         starts: list[int] = []
         max_ends: list[int] = []
-        cur_max = 0
+        current_max_end = 0
         for start, end, _ in intervals:
             starts.append(start)
-            if end > cur_max:
-                cur_max = end
-            max_ends.append(cur_max)
+            if end > current_max_end:
+                current_max_end = end
+            max_ends.append(current_max_end)
         self._func_intervals = intervals
         self._func_interval_starts = starts
         self._func_interval_max_ends = max_ends
@@ -1030,17 +1030,17 @@ class GenericBackend(BackEnd):
             return fn
         if va in self._func_at_cache:
             return self._func_at_cache[va]
-        idx = bisect_right(self._func_interval_starts, va) - 1
-        while idx >= 0 and self._func_interval_max_ends[idx] > va:
-            start, end, cand = self._func_intervals[idx]
+        index = bisect_right(self._func_interval_starts, va) - 1
+        while index >= 0 and self._func_interval_max_ends[index] > va:
+            start, end, candidate = self._func_intervals[index]
             if start <= va < end:
-                self._func_at_cache[va] = cand
-                return cand
-            idx -= 1
-        for cand in self._zero_span_funcs:
-            if cand.contains(address):
-                self._func_at_cache[va] = cand
-                return cand
+                self._func_at_cache[va] = candidate
+                return candidate
+            index -= 1
+        for candidate in self._zero_span_funcs:
+            if candidate.contains(address):
+                self._func_at_cache[va] = candidate
+                return candidate
         self._func_at_cache[va] = None
         return None
 
@@ -1119,7 +1119,7 @@ class GenericBackend(BackEnd):
         return None
 
     def _sorted_xref_sources(self) -> list[int]:
-        """Return lazily cached sorted instruction addresses present in ``_xrefs_from``."""
+        """Returns lazily cached sorted source addresses in ``_xrefs_from``."""
         sorted_addrs = self._xrefs_from_sorted
         if sorted_addrs is None or self._xrefs_from_sorted_len != len(self._xrefs_from):
             sorted_addrs = sorted(self._xrefs_from)
@@ -1128,24 +1128,24 @@ class GenericBackend(BackEnd):
         return sorted_addrs
 
     def instructions(self, start: Address, end: Address) -> Iterator[Address]:
-        s_val = int(start)
-        e_val = int(end)
+        start_addr = int(start)
+        end_addr = int(end)
         if self._disasm_mode == "xref_sites":
             self._ensure_xrefs_loaded()
             sorted_addrs = self._sorted_xref_sources()
-            lo = bisect_left(sorted_addrs, s_val)
-            hi = bisect_left(sorted_addrs, e_val, lo)
-            return (Address(addr) for addr in sorted_addrs[lo:hi])
+            low = bisect_left(sorted_addrs, start_addr)
+            high = bisect_left(sorted_addrs, end_addr, low)
+            return (Address(addr) for addr in sorted_addrs[low:high])
         fn = self.get_function_at(start)
-        if fn is not None and len(self._disasm_loaded_funcs) == 0 and s_val == fn.start.value:
+        if fn is not None and len(self._disasm_loaded_funcs) == 0 and start_addr == fn.start.value:
             self._ensure_all_disasm()
         elif fn is not None:
             self._ensure_func_disasm(fn.start.value)
         if fn is not None and fn.start.value in self._func_insn_addrs:
             return (
-                Address(a)
-                for a in self._func_insn_addrs[fn.start.value]
-                if s_val <= a < e_val
+                Address(addr)
+                for addr in self._func_insn_addrs[fn.start.value]
+                if start_addr <= addr < end_addr
             )
         if self._all_disasm_loaded:
             lo = bisect_right(self._all_insn_addrs_sorted, s_val - 1)

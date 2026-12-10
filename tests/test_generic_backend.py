@@ -40,8 +40,8 @@ SUPPORT_CLI = {support_cli_subcommands!r}
 args = sys.argv[1:]
 
 if args and args[0] == "imports" and "--json" in args:
-    with open({str(tmp_path / 'cli_subcmds.log')!r}, "a") as clf:
-        clf.write("imports\\n")
+    with open({str(tmp_path / 'cli_subcmds.log')!r}, "a") as log_file:
+        log_file.write("imports\\n")
     if not SUPPORT_CLI:
         sys.exit(2)
     print(json.dumps([
@@ -50,8 +50,8 @@ if args and args[0] == "imports" and "--json" in args:
     sys.exit(0)
 
 if args and args[0] == "strings" and "--json" in args:
-    with open({str(tmp_path / 'cli_subcmds.log')!r}, "a") as clf:
-        clf.write("strings\\n")
+    with open({str(tmp_path / 'cli_subcmds.log')!r}, "a") as log_file:
+        log_file.write("strings\\n")
     if not SUPPORT_CLI:
         sys.exit(2)
     print(json.dumps([

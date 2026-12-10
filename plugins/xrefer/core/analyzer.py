@@ -640,22 +640,19 @@ class XRefer:
                                 continue
                             self._record_caller_xref(start, int(ref.source), int(ref.target))
 
-    def _record_caller_xref(self, start: int, ref_source, ref_target: int | None = None) -> None:
+    def _record_caller_xref(
+        self,
+        start: int,
+        ref_source: int,
+        ref_target: int,
+    ) -> None:
         """Record one outgoing reference into caller_xrefs_cache."""
-        if ref_target is None:
-            src = int(ref_source.source)
-            tgt = int(ref_source.target)
+        targets = self.caller_xrefs_cache.setdefault(start, {})
+        sources = targets.get(ref_target)
+        if sources is None:
+            targets[ref_target] = {ref_source}
         else:
-            src = ref_source
-            tgt = ref_target
-        if start not in self.caller_xrefs_cache:
-            # function A -> function B call locations
-            self.caller_xrefs_cache[start] = {tgt: {src}}
-        else:
-            try:
-                self.caller_xrefs_cache[start][tgt].add(src)
-            except KeyError:
-                self.caller_xrefs_cache[start][tgt] = {src}
+            sources.add(ref_source)
 
     def get_user_xrefs(self, user_xrefs_path: str) -> List[Tuple[int, int]]:
         _xrefs = []
@@ -3367,13 +3364,9 @@ class XRefer:
             List[List[int]]: A list of call paths between the initial and final functions.
         """
         all_paths: List[List[int]] = []
-        path_buffer = deque([(final,)])
-        len_all = 0
-        len_buf = 1
-        pop = path_buffer.popleft
-        push = path_buffer.append
-        adj: Dict[int, Tuple[int, ...]] = {}
-        allow_or_init = (allowed | {initial}) if allowed is not None else None
+        path_buffer: deque[tuple[int, ...]] = deque([(final,)])
+        adjacency: dict[int, tuple[int, ...]] = {}
+        allowed_with_initial = (allowed | {initial}) if allowed is not None else None
         steps = 0
 
         # NOTE: progress is logged by the caller
@@ -3382,39 +3375,41 @@ class XRefer:
         # popup shows one tidy "Building call paths [i/total] :: ep -> leaf" line
         # per leaf instead of flickering through Function() reprs + per-pair
         # "Found N / No path" noise (the latter is redundant with the footer).
-        while len_buf and len_all < max_limit and len_buf < max_limit:
+        while path_buffer and len(all_paths) < max_limit and len(path_buffer) < max_limit:
             # A single pathological leaf can grind for a long time; honor
             # Cancel from inside the BFS too, not just between leaves.
             steps += 1
             if steps & 0x3FF == 0 and check_cancelled():
                 raise AnalysisCancelled("path building cancelled")
 
-            current_path = pop()
-            len_buf -= 1
+            current_path = path_buffer.popleft()
             target = current_path[-1]
             # Cache deduplicated tuple adjacency once per node so repeated
-            # expansion avoids creating temporary iterator/filter objects and
-            # guarantees path uniqueness without a global seen_paths set.
-            refs = adj.get(target)
-            if refs is None:
-                raw = preds.get(target, ())
-                if allow_or_init is not None:
-                    refs = tuple(dict.fromkeys(r for r in raw if r in allow_or_init))
+            # expansion guarantees path uniqueness without a global seen set.
+            candidate_refs = adjacency.get(target)
+            if candidate_refs is None:
+                source_refs = preds.get(target, ())
+                if allowed_with_initial is not None:
+                    candidate_refs = tuple(
+                        dict.fromkeys(
+                            parent_addr
+                            for parent_addr in source_refs
+                            if parent_addr in allowed_with_initial
+                        )
+                    )
                 else:
-                    refs = tuple(dict.fromkeys(raw))
-                adj[target] = refs
-            for ref in refs:
-                if ref in current_path:
+                    candidate_refs = tuple(dict.fromkeys(source_refs))
+                adjacency[target] = candidate_refs
+            for parent_addr in candidate_refs:
+                if parent_addr in current_path:
                     continue
-                if ref == initial:
+                if parent_addr == initial:
                     # Completion is checked before the pruning filter so the
                     # allowed set can only ever skip dead expansion, never a
                     # finished path.
-                    all_paths.append([ref, *current_path[::-1]])
-                    len_all += 1
-                elif allowed is None or ref in allowed:
-                    push(current_path + (ref,))
-                    len_buf += 1
+                    all_paths.append([parent_addr, *current_path[::-1]])
+                elif allowed is None or parent_addr in allowed:
+                    path_buffer.append(current_path + (parent_addr,))
 
         return all_paths
 
