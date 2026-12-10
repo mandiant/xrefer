@@ -36,7 +36,7 @@ import subprocess
 import threading
 import time
 import weakref
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from typing import Any
 
@@ -513,6 +513,11 @@ class GenericBackend(BackEnd):
         self._exports: list[tuple[str, Address]] = []
         self._functions: dict[int, GenericFunction] = {}
         self._func_addrs: list[int] = []
+        self._func_intervals: list[tuple[int, int, GenericFunction]] = []
+        self._func_interval_starts: list[int] = []
+        self._func_interval_max_ends: list[int] = []
+        self._zero_span_funcs: list[GenericFunction] = []
+        self._func_at_cache: dict[int, GenericFunction | None] = {}
         self._name_to_addr: dict[str, int] = {}
         self._addr_to_name: dict[int, str] = {}
         self._image_base: int = 0
@@ -521,6 +526,9 @@ class GenericBackend(BackEnd):
         self._xrefs_loaded = False
         self._xrefs_to: dict[int, list[GenericXref]] = {}
         self._xrefs_from: dict[int, list[GenericXref]] = {}
+        self._edge_seen: set[tuple[int, int, XrefType]] = set()
+        self._xrefs_from_sorted: list[int] | None = None
+        self._xrefs_from_sorted_len: int = -1
         self._iat_slot_addrs: set[int] = set()
 
         self._disasm_loaded_funcs: set[int] = set()
@@ -601,42 +609,43 @@ class GenericBackend(BackEnd):
 
     def _initialize(self) -> None:
         t0 = time.perf_counter()
-        # Query CLI subcommands concurrently when supported; fall back to stdio
-        # JSONL replies if a tool exposes only the stdio protocol.
-        imp_proc = self._spawn_json_subcommand("imports")
-        str_proc = self._spawn_json_subcommand("strings")
-
+        # Request imports/strings inside the single --serve startup batch so we
+        # do not spawn two extra analyzer subprocesses (paying binary load /
+        # unpacking 3x) when --serve already supports them. Fall back to CLI
+        # subcommands only if --serve omits either payload.
         replies = self._rpc_batch([
             {"cmd": "info"},
             {"cmd": "list"},
             {"cmd": "exports"},
+            {"cmd": "imports"},
+            {"cmd": "strings", "min_len": 1},
         ])
         self._info = replies[0]
         raw_funcs = replies[1].get("functions", [])
         raw_exports = replies[2].get("exports", [])
         t_serve = time.perf_counter() - t0
 
-        cli_imports = self._collect_json_list(imp_proc, "imports")
-        cli_strings = self._collect_json_list(str_proc, "strings")
+        imports_reply = replies[3]
+        strings_reply = replies[4]
+        fallback_procs: list[tuple[str, subprocess.Popen[str]]] = []
 
-        fallback_cmds: list[tuple[str, dict[str, Any]]] = []
-        if cli_imports is None:
-            fallback_cmds.append(("imports", {"cmd": "imports"}))
+        if imports_reply.get("ok") and isinstance(imports_reply.get("imports"), list):
+            self._raw_imports = imports_reply["imports"]
         else:
-            self._raw_imports = cli_imports
-        if cli_strings is None:
-            fallback_cmds.append(("strings", {"cmd": "strings", "min_len": 1}))
-        else:
-            self._raw_strings = cli_strings
+            fallback_procs.append(("imports", self._spawn_json_subcommand("imports")))
 
-        if fallback_cmds:
-            fb_replies = self._rpc_batch([c for _, c in fallback_cmds])
-            for (kind, _), resp in zip(fallback_cmds, fb_replies, strict=False):
-                if resp.get("ok"):
-                    if kind == "imports":
-                        self._raw_imports = resp.get("imports", [])
-                    elif kind == "strings":
-                        self._raw_strings = resp.get("strings", [])
+        if strings_reply.get("ok") and isinstance(strings_reply.get("strings"), list):
+            self._raw_strings = strings_reply["strings"]
+        else:
+            fallback_procs.append(("strings", self._spawn_json_subcommand("strings")))
+
+        for kind, proc in fallback_procs:
+            cli_list = self._collect_json_list(proc, kind)
+            if cli_list is not None:
+                if kind == "imports":
+                    self._raw_imports = cli_list
+                elif kind == "strings":
+                    self._raw_strings = cli_list
 
         t_init = time.perf_counter() - t0
         self.timings["serve_startup_s"] = t_serve
@@ -669,6 +678,7 @@ class GenericBackend(BackEnd):
                 self._name_to_addr.setdefault(fn._display_name, va)
 
         self._func_addrs = sorted(self._functions.keys())
+        self._rebuild_func_intervals()
 
         for imp in self._raw_imports:
             name = str(imp.get("name") or "")
@@ -731,23 +741,17 @@ class GenericBackend(BackEnd):
 
     def _ingest_xref_reply(self, target_va: int, resp: dict[str, Any]) -> None:
         target_addr = Address(target_va)
-        seen_edges: set[tuple[int, XrefType]] = {
-            (x.source.value, x.type) for x in self._xrefs_to.get(target_va, ())
-        }
+        edge_seen = self._edge_seen
 
         def _record(src_va: int, xtype: XrefType, dst_addr: Address = target_addr) -> None:
             dst_val = dst_addr.value
-            if dst_val == target_va and (src_va, xtype) in seen_edges:
+            edge_key = (src_va, dst_val, xtype)
+            if edge_key in edge_seen:
                 return
-            if dst_val == target_va:
-                seen_edges.add((src_va, xtype))
+            edge_seen.add(edge_key)
             xref = GenericXref(Address(src_va), dst_addr, xtype)
-            bucket = self._xrefs_to.setdefault(dst_val, [])
-            if not any(x.source.value == src_va and x.type == xtype for x in bucket):
-                bucket.append(xref)
-            from_bucket = self._xrefs_from.setdefault(src_va, [])
-            if not any(x.target.value == dst_val and x.type == xtype for x in from_bucket):
-                from_bucket.append(xref)
+            self._xrefs_to.setdefault(dst_val, []).append(xref)
+            self._xrefs_from.setdefault(src_va, []).append(xref)
 
         data_reads = resp.get("data_reads") or []
         for key, xtype in (
@@ -991,18 +995,53 @@ class GenericBackend(BackEnd):
     def functions(self) -> Iterator[Function]:
         return (self._functions[va] for va in self._func_addrs)
 
+    def _rebuild_func_intervals(self) -> None:
+        """Builds a sorted interval index with prefix max-ends for O(log N) lookup."""
+        intervals: list[tuple[int, int, GenericFunction]] = []
+        zero_span: list[GenericFunction] = []
+        for va in self._func_addrs:
+            fn = self._functions[va]
+            ranges = fn.chunk_ranges
+            if ranges:
+                for start, end in ranges:
+                    if end > start:
+                        intervals.append((start, end, fn))
+            else:
+                zero_span.append(fn)
+        intervals.sort(key=lambda interval: (interval[0], interval[1]))
+        starts: list[int] = []
+        max_ends: list[int] = []
+        current_max_end = 0
+        for start, end, _ in intervals:
+            starts.append(start)
+            if end > current_max_end:
+                current_max_end = end
+            max_ends.append(current_max_end)
+        self._func_intervals = intervals
+        self._func_interval_starts = starts
+        self._func_interval_max_ends = max_ends
+        self._zero_span_funcs = zero_span
+        self._func_at_cache.clear()
+
     def get_function_at(self, address: Address) -> Function | None:
         va = int(address)
-        if va in self._functions:
-            return self._functions[va]
-        idx = bisect_right(self._func_addrs, va) - 1
-        if idx >= 0:
-            cand = self._functions[self._func_addrs[idx]]
-            if cand.contains(address):
-                return cand
-        for fn in self._functions.values():
-            if fn.contains(address):
-                return fn
+        fn = self._functions.get(va)
+        if fn is not None:
+            return fn
+        if va in self._func_at_cache:
+            return self._func_at_cache[va]
+        index = bisect_right(self._func_interval_starts, va) - 1
+        while index >= 0 and self._func_interval_max_ends[index] > va:
+            start, end, candidate = self._func_intervals[index]
+            if start <= va < end:
+                self._func_at_cache[va] = candidate
+                return candidate
+            index -= 1
+        for candidate in self._zero_span_funcs:
+            if candidate.contains(address):
+                self._func_at_cache[va] = candidate
+                return candidate
+        self._func_at_cache[va] = None
         return None
 
     def strings(self, min_length: int = String.MIN_LENGTH) -> Iterator[String]:
@@ -1031,7 +1070,7 @@ class GenericBackend(BackEnd):
     def get_xrefs_from(self, address: Address, far_only: bool = False) -> Iterator[Xref]:
         self._ensure_xrefs_loaded()
         refs = self._xrefs_from.get(int(address), ())
-        if not far_only:
+        if not far_only or not refs:
             return iter(refs)
         fn = self.get_function_at(address)
         if fn is None:
@@ -1079,25 +1118,34 @@ class GenericBackend(BackEnd):
                 return chunk
         return None
 
+    def _sorted_xref_sources(self) -> list[int]:
+        """Returns lazily cached sorted source addresses in ``_xrefs_from``."""
+        sorted_addrs = self._xrefs_from_sorted
+        if sorted_addrs is None or self._xrefs_from_sorted_len != len(self._xrefs_from):
+            sorted_addrs = sorted(self._xrefs_from)
+            self._xrefs_from_sorted = sorted_addrs
+            self._xrefs_from_sorted_len = len(self._xrefs_from)
+        return sorted_addrs
+
     def instructions(self, start: Address, end: Address) -> Iterator[Address]:
-        s_val = int(start)
-        e_val = int(end)
-        fn = self.get_function_at(start)
+        start_addr = int(start)
+        end_addr = int(end)
         if self._disasm_mode == "xref_sites":
             self._ensure_xrefs_loaded()
-            return (
-                Address(addr)
-                for addr in sorted(a for a in self._xrefs_from if s_val <= a < e_val)
-            )
-        if fn is not None and len(self._disasm_loaded_funcs) == 0 and s_val == fn.start.value:
+            sorted_addrs = self._sorted_xref_sources()
+            low = bisect_left(sorted_addrs, start_addr)
+            high = bisect_left(sorted_addrs, end_addr, low)
+            return (Address(addr) for addr in sorted_addrs[low:high])
+        fn = self.get_function_at(start)
+        if fn is not None and len(self._disasm_loaded_funcs) == 0 and start_addr == fn.start.value:
             self._ensure_all_disasm()
         elif fn is not None:
             self._ensure_func_disasm(fn.start.value)
         if fn is not None and fn.start.value in self._func_insn_addrs:
             return (
-                Address(a)
-                for a in self._func_insn_addrs[fn.start.value]
-                if s_val <= a < e_val
+                Address(addr)
+                for addr in self._func_insn_addrs[fn.start.value]
+                if start_addr <= addr < end_addr
             )
         if self._all_disasm_loaded:
             lo = bisect_right(self._all_insn_addrs_sorted, s_val - 1)
@@ -1148,9 +1196,16 @@ class GenericBackend(BackEnd):
 
     def _add_user_xref_impl(self, source: Address, target: Address) -> None:
         self._ensure_xrefs_loaded()
+        src_va = int(source)
+        tgt_va = int(target)
+        edge_key = (src_va, tgt_va, XrefType.CALL)
+        if edge_key in self._edge_seen:
+            return
+        self._edge_seen.add(edge_key)
         xref = GenericXref(source, target, XrefType.CALL)
-        self._xrefs_to.setdefault(int(target), []).append(xref)
-        self._xrefs_from.setdefault(int(source), []).append(xref)
+        self._xrefs_to.setdefault(tgt_va, []).append(xref)
+        self._xrefs_from.setdefault(src_va, []).append(xref)
+        self._xrefs_from_sorted_len = -1
 
     def _set_comment_impl(self, address: Address, comment: str) -> None:
         self._rpc({"cmd": "comment", "addr": f"0x{int(address):x}", "comment": comment})

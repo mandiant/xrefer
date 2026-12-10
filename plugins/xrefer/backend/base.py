@@ -95,9 +95,6 @@ class Address(int):
     def __repr__(self):
         return f"0x{self:x}"
 
-    def __hash__(self):
-        return int.__hash__(self)
-
     @property
     def value(self) -> int:
         """Return the raw integer value of the address."""

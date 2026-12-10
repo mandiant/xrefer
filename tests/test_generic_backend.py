@@ -40,6 +40,8 @@ SUPPORT_CLI = {support_cli_subcommands!r}
 args = sys.argv[1:]
 
 if args and args[0] == "imports" and "--json" in args:
+    with open({str(tmp_path / 'cli_subcmds.log')!r}, "a") as log_file:
+        log_file.write("imports\\n")
     if not SUPPORT_CLI:
         sys.exit(2)
     print(json.dumps([
@@ -48,6 +50,8 @@ if args and args[0] == "imports" and "--json" in args:
     sys.exit(0)
 
 if args and args[0] == "strings" and "--json" in args:
+    with open({str(tmp_path / 'cli_subcmds.log')!r}, "a") as log_file:
+        log_file.write("strings\\n")
     if not SUPPORT_CLI:
         sys.exit(2)
     print(json.dumps([
@@ -100,8 +104,8 @@ if "--serve" in args:
             print(json.dumps({{
                 "ok": True,
                 "strings": [
-                    {{"va": "0x402000", "value": "hello", "xref_count": 1}},
-                    {{"va": "0x402010", "value": "unused", "xref_count": 0}},
+                    {{"va": "0x402000", "value": "hello", "encoding": "utf8", "xref_count": 1}},
+                    {{"va": "0x402010", "value": "unused", "encoding": "utf16le", "xref_count": 0}},
                 ],
             }}), flush=True)
         elif op == "xrefs":

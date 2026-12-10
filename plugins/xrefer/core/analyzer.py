@@ -635,7 +635,7 @@ class XRefer:
                             # Skip references pointing within the same function
                             if any(cs <= target < ce for cs, ce in ranges):
                                 continue
-                            self._record_caller_xref(start, ref)
+                            self._record_caller_xref(start, int(ref.source), target)
             else:
                 # Backend can't enumerate chunks — original per-block walk
                 # with per-ref containment.
@@ -646,18 +646,21 @@ class XRefer:
                             # Check if the reference points within the same function
                             if Address(ref.target) in func:
                                 continue
-                            self._record_caller_xref(start, ref)
+                            self._record_caller_xref(start, int(ref.source), int(ref.target))
 
-    def _record_caller_xref(self, start: int, ref) -> None:
+    def _record_caller_xref(
+        self,
+        start: int,
+        ref_source: int,
+        ref_target: int,
+    ) -> None:
         """Record one outgoing reference into caller_xrefs_cache."""
-        if start not in self.caller_xrefs_cache:
-            # function A -> function B call locations
-            self.caller_xrefs_cache[start] = {ref.target: {ref.source}}
+        targets = self.caller_xrefs_cache.setdefault(start, {})
+        sources = targets.get(ref_target)
+        if sources is None:
+            targets[ref_target] = {ref_source}
         else:
-            try:
-                self.caller_xrefs_cache[start][ref.target].add(ref.source)
-            except KeyError:
-                self.caller_xrefs_cache[start][ref.target] = {ref.source}
+            sources.add(ref_source)
 
     def get_user_xrefs(self, user_xrefs_path: str) -> List[Tuple[int, int]]:
         _xrefs = []
@@ -3401,15 +3404,10 @@ class XRefer:
             List[List[int]]: A list of call paths between the initial and final functions.
         """
         all_paths: List[List[int]] = []
-        seen_paths: Set[Tuple[int, ...]] = set()
-        path_buffer = deque([[final]])
+        path_buffer: deque[tuple[int, ...]] = deque([(final,)])
+        adjacency: dict[int, tuple[int, ...]] = {}
+        allowed_with_initial = (allowed | {initial}) if allowed is not None else None
         steps = 0
-
-        def record_path(path: List[int]) -> None:
-            key = tuple(path)
-            if key not in seen_paths:
-                seen_paths.add(key)
-                all_paths.append(path)
 
         # NOTE: progress is logged by the caller
         # (generate_all_simple_call_paths_for_ep) with a clean function name and
@@ -3426,17 +3424,32 @@ class XRefer:
 
             current_path = path_buffer.popleft()
             target = current_path[-1]
-            # The shared set from preds is only iterated, never mutated.
-            for ref in preds.get(target, ()):
-                if ref in current_path:
+            # Cache deduplicated tuple adjacency once per node so repeated
+            # expansion guarantees path uniqueness without a global seen set.
+            candidate_refs = adjacency.get(target)
+            if candidate_refs is None:
+                source_refs = preds.get(target, ())
+                if allowed_with_initial is not None:
+                    candidate_refs = tuple(
+                        dict.fromkeys(
+                            parent_addr
+                            for parent_addr in source_refs
+                            if parent_addr in allowed_with_initial
+                        )
+                    )
+                else:
+                    candidate_refs = tuple(dict.fromkeys(source_refs))
+                adjacency[target] = candidate_refs
+            for parent_addr in candidate_refs:
+                if parent_addr in current_path:
                     continue
-                if ref == initial:
+                if parent_addr == initial:
                     # Completion is checked before the pruning filter so the
                     # allowed set can only ever skip dead expansion, never a
                     # finished path.
-                    record_path((current_path + [ref])[::-1])
-                elif allowed is None or ref in allowed:
-                    path_buffer.append(current_path + [ref])
+                    all_paths.append([parent_addr, *current_path[::-1]])
+                elif allowed is None or parent_addr in allowed:
+                    path_buffer.append(current_path + (parent_addr,))
 
         return all_paths
 
