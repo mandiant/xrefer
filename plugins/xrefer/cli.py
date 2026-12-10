@@ -13,7 +13,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Literal
 
-from xrefer.core.settings import deep_merge_settings
+from xrefer.core import settings as xrefer_settings
 
 BACKEND = Literal["ida", "binaryninja", "ghidra", "generic"]
 
@@ -417,34 +417,46 @@ _PROVIDER_ENV_FAST_PATHS: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = 
 
 
 def _fast_env_provider_present(model_id: str) -> bool | None:
-    """Check standard provider env vars without importing litellm.
+    """Checks standard provider env vars without importing litellm.
 
-    Returns ``True`` when a known provider's required environment variables are
-    already populated, or ``None`` to fall back to ``litellm.validate_environment``.
+    Args:
+        model_id: Model identifier string with provider prefix.
+
+    Returns:
+        ``True`` when a known provider's required environment variables are
+        populated, or ``None`` to fall back to ``litellm.validate_environment``.
     """
     for prefix, key_groups in _PROVIDER_ENV_FAST_PATHS:
         if model_id.startswith(prefix):
-            for group in key_groups:
-                if all(os.getenv(k) for k in group):
+            for env_group in key_groups:
+                if all(os.getenv(env_var) for env_var in env_group):
                     return True
             return None
     return None
 
 
+def _preload_llm_modules() -> None:
+    """Imports heavy DSPy/LiteLLM modules in the background warmup thread."""
+    try:
+        # Deferred imports keep initial CLI parsing and --no-llm startup fast.
+        import dspy  # noqa: F401
+        import litellm  # noqa: F401
+        from xrefer.llm import processor as _processor  # noqa: F401
+    except (ImportError, OSError, RuntimeError):
+        # Best-effort speculative warmup; active analysis imports loudly later.
+        pass
+
+
 def _start_llm_preload_async() -> threading.Thread | None:
-    """Preload heavy DSPy/LiteLLM imports in parallel with backend startup."""
+    """Preloads heavy DSPy/LiteLLM imports in parallel with backend startup.
+
+    Returns:
+        The started background daemon thread, or ``None`` when disabled.
+    """
     if os.getenv("XREFER_PRELOAD_LLM", "1") == "0":
         return None
 
-    def _preload() -> None:
-        try:
-            import dspy  # noqa: F401
-            import litellm  # noqa: F401
-            from xrefer.llm import processor as _proc  # noqa: F401
-        except Exception:
-            pass
-
-    thread = threading.Thread(target=_preload, daemon=True)
+    thread = threading.Thread(target=_preload_llm_modules, daemon=True)
     thread.start()
     return thread
 
@@ -455,16 +467,22 @@ def maybe_prompt_for_llm_settings(
     llm_disabled: bool = False,
     cli_overrides: dict[str, Any] | None = None,
 ) -> bool:
-    """Validate/prompt LLM settings after applying CLI overrides.
+    """Validates or prompts for LLM settings after applying CLI overrides.
 
-    Returns ``True`` when LLM lookups are configured and active for this run.
+    Args:
+        settings_path: Path to the persisted user settings JSON file.
+        cli_api_key: Explicit API key supplied via CLI flag, if any.
+        llm_disabled: Whether ``--no-llm`` was specified on the CLI.
+        cli_overrides: Effective settings overrides resolved from CLI flags.
+
+    Returns:
+        ``True`` when LLM lookups remain configured and active for this run.
     """
-    # Nothing to prompt for if the user disabled the LLM.
     if llm_disabled:
         return False
     settings = _load_llm_settings(settings_path)
     if cli_overrides:
-        deep_merge_settings(settings, cli_overrides)
+        xrefer_settings.deep_merge_settings(settings, cli_overrides)
     if not settings.get("llm_lookups", True):
         return False
     if cli_api_key:
@@ -523,9 +541,9 @@ def _env_has_provider_key(model_id: str) -> bool:
     (the provider-standard vars: GEMINI_API_KEY, OPENAI_API_KEY, etc.)."""
     if not model_id:
         return False
-    fast = _fast_env_provider_present(model_id)
-    if fast is not None:
-        return fast
+    provider_ready = _fast_env_provider_present(model_id)
+    if provider_ready is not None:
+        return provider_ready
     try:
         import litellm
         return bool(litellm.validate_environment(model=model_id).get("keys_in_environment"))
