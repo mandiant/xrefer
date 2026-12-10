@@ -425,16 +425,19 @@ class XRefer:
             except Exception as err:
                 log(f"Library categorization failed ({err}) — keeping default grouping for this run")
 
-        lib_cat_map = self.categories.get("libs") or {}
-        lib_cat_names = self.categories.get("lib_categories") or []
+        lib_category_map = self.categories.get("libs") or {}
+        lib_category_names = self.categories.get("lib_categories") or []
         for lib_ref in self.lang.lib_refs:
             category = None
-            category_index = lib_cat_map.get(lib_ref[1])
-            if category_index is not None and 0 <= category_index < len(lib_cat_names):
-                category = lib_cat_names[category_index]
+            category_index = lib_category_map.get(lib_ref[1])
+            if category_index is not None and 0 <= category_index < len(lib_category_names):
+                category = lib_category_names[category_index]
             if category is None:
                 if categorize_attempted:
-                    log(f"Warning: Failed to categorize library {lib_ref[1]}: missing category mapping")
+                    log(
+                        f"Warning: Failed to categorize library {lib_ref[1]}: "
+                        "missing category mapping"
+                    )
                 category = lib_ref[3]
             entity = (category, lib_ref[1], EntityType.LIBRARY)
             e_index = self.set_and_get_entity_index(entity)
@@ -1651,15 +1654,17 @@ class XRefer:
         assert self.cluster_analysis is not None
 
     def _cluster_xref_types(self) -> tuple[str, ...]:
-        """Select artifact xref categories allowed to seed clustering.
+        """Selects artifact xref categories allowed to seed clustering.
 
-        In ``--mode light`` under ``LangDefault``, ``lib_refs`` only contains
+        In ``--mode light`` under ``LangDefault``, ``lib_refs`` contains only
         uncategorized compiler/CRT FLIRT symbols (``origin='L'``); skipping
         ``"libs"`` avoids inflating clusters with CRT noise while keeping
         ``LangRust`` crate references intact.
         """
         lang_id = getattr(getattr(self, "lang", None), "id", None)
-        analysis_opts = (self.settings.get("analysis_options") or {}) if isinstance(getattr(self, "settings", None), dict) else {}
+        analysis_opts = {}
+        if isinstance(getattr(self, "settings", None), dict):
+            analysis_opts = self.settings.get("analysis_options") or {}
         if (
             self.mode == "light"
             and lang_id == "lang_default"

@@ -18,30 +18,35 @@ from __future__ import annotations
 
 import types
 
-from xrefer.core.analyzer import Reference, XRefer
+from xrefer.core import analyzer
+from xrefer.llm import base
+from xrefer.llm import cluster_analyzer
 
 
-def _make_stub_xrefer(mode: str, lang_id: str) -> XRefer:
-    xr = object.__new__(XRefer)
-    xr.mode = mode
-    xr.lang = types.SimpleNamespace(id=lang_id, lib_refs=[(0x1000, "std::initlocks", 1, "uncategorized")])
-    xr.settings = {"enable_exclusions": True, "analysis_options": {}}
-    xr.excluded_entities = set()
-    xr.llm_lookups = True
-    xr.report_data_mode = "none"
-    xr.categories = {"libs": {}, "lib_categories": []}
-    xr.entities = [
+def _make_stub_xrefer(mode: str, lang_id: str) -> analyzer.XRefer:
+    xrefer_analyzer = object.__new__(analyzer.XRefer)
+    xrefer_analyzer.mode = mode
+    xrefer_analyzer.lang = types.SimpleNamespace(
+        id=lang_id,
+        lib_refs=[(0x1000, "std::initlocks", 1, "uncategorized")],
+    )
+    xrefer_analyzer.settings = {"enable_exclusions": True, "analysis_options": {}}
+    xrefer_analyzer.excluded_entities = set()
+    xrefer_analyzer.llm_lookups = True
+    xrefer_analyzer.report_data_mode = "none"
+    xrefer_analyzer.categories = {"libs": {}, "lib_categories": []}
+    xrefer_analyzer.entities = [
         ("uncategorized", "std::initlocks", 1, ""),
         ("api", "InternetOpenW", 2, ""),
     ]
-    xr.reverse_entity_lookup_index = {
+    xrefer_analyzer.reverse_entity_lookup_index = {
         "std::initlocks": 0,
         "InternetOpenW": 1,
     }
-    xr.lib_refs = []
-    xr.global_xrefs = {
+    xrefer_analyzer.lib_refs = []
+    xrefer_analyzer.global_xrefs = {
         0x401000: {
-            xr.DIRECT_XREFS: {
+            xrefer_analyzer.DIRECT_XREFS: {
                 "libs": {0},
                 "imports": set(),
                 "strings": set(),
@@ -49,7 +54,7 @@ def _make_stub_xrefer(mode: str, lang_id: str) -> XRefer:
             },
         },
         0x402000: {
-            xr.DIRECT_XREFS: {
+            xrefer_analyzer.DIRECT_XREFS: {
                 "libs": set(),
                 "imports": {1},
                 "strings": set(),
@@ -57,49 +62,54 @@ def _make_stub_xrefer(mode: str, lang_id: str) -> XRefer:
             },
         },
     }
-    return xr
+    return xrefer_analyzer
 
 
-def test_light_mode_lang_default_skips_uncategorized_libs_in_clustering():
-    xr = _make_stub_xrefer("light", "lang_default")
-    assert xr._cluster_xref_types() == ("imports", "strings", "capa")
+def test_light_mode_lang_default_skips_uncategorized_libs_in_clustering() -> None:
+    xrefer_analyzer = _make_stub_xrefer("light", "lang_default")
+    assert xrefer_analyzer._cluster_xref_types() == ("imports", "strings", "capa")
 
-    xr.generate_list_of_non_excluded_functions()
+    xrefer_analyzer.generate_list_of_non_excluded_functions()
     # 0x401000 has only CRT 'libs' -> skipped; 0x402000 has 'imports' -> kept.
-    assert xr.artifact_functions == {0x402000}
+    assert xrefer_analyzer.artifact_functions == {0x402000}
 
-    captured = {}
-    xr.analyze_clusters = lambda entities, force_no_cache=False: captured.__setitem__("entities", set(entities))
-    from xrefer.llm.base import ModelConfig
-    from xrefer.llm.cluster_analyzer import ClusterAnalyzer
+    captured: dict[str, set[int]] = {}
+    xrefer_analyzer.analyze_clusters = (
+        lambda entities, force_no_cache=False: captured.__setitem__("entities", set(entities))
+    )
 
-    orig_cfg = ClusterAnalyzer.current_config
-    ClusterAnalyzer.current_config = ModelConfig(model_id="gemini/x", api_key="k")
+    original_config = cluster_analyzer.ClusterAnalyzer.current_config
+    cluster_analyzer.ClusterAnalyzer.current_config = base.ModelConfig(
+        model_id="gemini/x",
+        api_key="k",
+    )
     try:
-        xr.cluster_all_non_excluded(save=False)
+        xrefer_analyzer.cluster_all_non_excluded(save=False)
     finally:
-        ClusterAnalyzer.current_config = orig_cfg
+        cluster_analyzer.ClusterAnalyzer.current_config = original_config
     assert captured["entities"] == {1}
 
 
-def test_light_mode_rust_and_full_mode_preserve_lib_refs():
-    xr_rust = _make_stub_xrefer("light", "lang_rust")
-    assert "libs" in xr_rust._cluster_xref_types()
-    xr_rust.generate_list_of_non_excluded_functions()
-    assert xr_rust.artifact_functions == {0x401000, 0x402000}
+def test_light_mode_rust_and_full_mode_preserve_lib_refs() -> None:
+    rust_analyzer = _make_stub_xrefer("light", "lang_rust")
+    assert "libs" in rust_analyzer._cluster_xref_types()
+    rust_analyzer.generate_list_of_non_excluded_functions()
+    assert rust_analyzer.artifact_functions == {0x401000, 0x402000}
 
-    xr_full = _make_stub_xrefer("full", "lang_default")
-    assert "libs" in xr_full._cluster_xref_types()
-    xr_full.generate_list_of_non_excluded_functions()
-    assert xr_full.artifact_functions == {0x401000, 0x402000}
+    full_analyzer = _make_stub_xrefer("full", "lang_default")
+    assert "libs" in full_analyzer._cluster_xref_types()
+    full_analyzer.generate_list_of_non_excluded_functions()
+    assert full_analyzer.artifact_functions == {0x401000, 0x402000}
 
 
-def test_sift_libs_suppresses_uncategorized_warning_spam_in_light_mode(monkeypatch):
-    xr = _make_stub_xrefer("light", "lang_default")
-    xr.set_and_get_entity_index = lambda ent: 0
-    logged = []
-    monkeypatch.setattr("xrefer.core.analyzer.log", logged.append)
+def test_sift_libs_suppresses_uncategorized_warning_spam_in_light_mode(
+    monkeypatch,
+) -> None:
+    xrefer_analyzer = _make_stub_xrefer("light", "lang_default")
+    xrefer_analyzer.set_and_get_entity_index = lambda _entity: 0
+    logged: list[str] = []
+    monkeypatch.setattr(analyzer, "log", logged.append)
 
-    xr.sift_libs()
-    assert xr.lib_refs == [Reference(0x1000, 0, 1)]
+    xrefer_analyzer.sift_libs()
+    assert xrefer_analyzer.lib_refs == [analyzer.Reference(0x1000, 0, 1)]
     assert not any("Failed to categorize library" in msg for msg in logged)
