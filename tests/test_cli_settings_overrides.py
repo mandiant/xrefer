@@ -20,6 +20,7 @@ override dict), and the env-aware ``_missing_llm_fields`` (so an exported
 provider key satisfies the LLM gate without prompting). No IDA / LLM / network.
 """
 
+import sys
 import types
 
 import xrefer.cli as climod
@@ -171,3 +172,109 @@ def test_saved_key_satisfies_without_env(monkeypatch):
     monkeypatch.setattr(climod, "_env_has_provider_key", _spy)
     assert _missing_llm_fields({"llm_model_id": "gemini/x", "api_key": "saved"}) == []
     assert called["env"] is False
+
+
+def test_maybe_prompt_applies_vertex_override_without_litellm_import_or_warning(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("VERTEXAI_PROJECT", "test-proj")
+    monkeypatch.setenv("VERTEXAI_LOCATION", "global")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    # Ensure litellm.validate_environment is not needed when Vertex env exists.
+    monkeypatch.setitem(sys.modules, "litellm", None)
+
+    settings_path = tmp_path / "missing_settings.json"
+    active = climod.maybe_prompt_for_llm_settings(
+        settings_path,
+        cli_overrides={"llm_model_id": "vertex_ai/gemini-3.7-flash"},
+    )
+    assert active is True
+    assert "missing: api_key" not in capsys.readouterr().out
+
+
+def test_maybe_prompt_short_circuits_on_no_llm_override_without_warning(
+    tmp_path, monkeypatch, capsys
+):
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(
+        '{"llm_lookups": true, "llm_model_id": "gemini/gemini-flash-latest"}',
+        encoding="utf-8",
+    )
+
+    def _fail_validation(_unused_settings):
+        raise AssertionError("must not validate")
+
+    monkeypatch.setattr(climod, "_missing_llm_fields", _fail_validation)
+
+    active = climod.maybe_prompt_for_llm_settings(
+        settings_path,
+        llm_disabled=True,
+        cli_overrides={"llm_lookups": False},
+    )
+    assert active is False
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_applies_model_override_before_prompting_and_preloads_once(
+    tmp_path, monkeypatch, capsys
+):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"\x00" * 64)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("VERTEXAI_PROJECT", "test-proj")
+    monkeypatch.setenv("VERTEXAI_LOCATION", "global")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    preloaded = {"count": 0}
+
+    def _record_preload() -> None:
+        preloaded["count"] += 1
+
+    monkeypatch.setattr(climod, "_start_llm_preload_async", _record_preload)
+    monkeypatch.setattr(climod, "_analyze_generic", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        climod,
+        "setup_generic_backend",
+        lambda _backend_bin=None: {"backend_bin": "/bin/true"},
+    )
+    monkeypatch.setattr(
+        climod.sys,
+        "argv",
+        [
+            "xrefer",
+            str(sample),
+            "--backend",
+            "generic",
+            "--backend-bin",
+            "/bin/true",
+            "--model",
+            "vertex_ai/gemini-3.7-flash",
+            "--report-data-mode",
+            "none",
+        ],
+    )
+    climod.cli()
+    stdout_text = capsys.readouterr().out
+    assert "missing: api_key" not in stdout_text
+    assert "Running without LLM" not in stdout_text
+    assert preloaded["count"] == 1
+
+
+class _FakeLitellm:
+    calls: list[str] = []
+
+    @classmethod
+    def validate_environment(cls, model: str) -> dict[str, bool]:
+        cls.calls.append(model)
+        return {"keys_in_environment": True}
+
+
+def test_env_has_provider_key_falls_back_to_litellm_for_unrecognized_provider(
+    monkeypatch,
+):
+    _FakeLitellm.calls.clear()
+    monkeypatch.setitem(sys.modules, "litellm", _FakeLitellm)
+    assert climod._env_has_provider_key("bedrock/anthropic.claude-v2") is True
+    assert _FakeLitellm.calls == ["bedrock/anthropic.claude-v2"]
