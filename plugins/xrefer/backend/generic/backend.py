@@ -3,22 +3,26 @@
 Executable discovery:
     Resolved from ``--backend-bin`` (CLI) or environment variables
     ``XREFER_GENERIC_BIN`` / ``XREFER_BACKEND_BIN``. Optional daemon arguments
-    default to ``--serve`` and can be overridden via ``XREFER_GENERIC_ARGS``.
+    default to ``--serve --analysis-only`` (with automatic fallback to
+    ``--serve``) and can be overridden via ``XREFER_GENERIC_ARGS``.
 
-Stdio JSONL protocol (``<bin> --serve <binary>``):
+Stdio JSONL protocol (``<bin> --serve [--analysis-only] <binary>``):
     Each newline-delimited JSON request receives one newline-delimited JSON
     response with ``"ok": true`` on success:
 
     - ``{"cmd": "info"}`` -> ``format``, ``arch``/``arch_name``, ``bits``,
       ``image_base``, ``file_size``, ``sections`` (``name``, ``va``, ``vsize``,
       ``raw_size``, ``file_offset``, ``exec``, ``read``, ``write``)
+    - ``{"cmd": "snapshot", "include_blocks": true, "include_insn_xrefs": true}``
+      -> ``functions`` + ``insn_xrefs`` (falls back to ``list`` + ``xrefs``)
     - ``{"cmd": "list"}`` -> ``functions`` (``addr``, ``name``, ``origin`` in
       ``{U, L, T}``, ``size``, optional ``name_source``, ``chunk_ranges``,
-      ``basic_blocks``)
+      ``basic_blocks``/``blocks``)
     - ``{"cmd": "exports"}`` / ``{"cmd": "imports"}`` / ``{"cmd": "strings"}``
     - ``{"cmd": "xrefs", "addr": "0x..."}`` -> ``callers``, ``data_reads``,
       ``data_writes``, ``addr_taken`` (plus optional ``target_addr`` / ``plt_stub``)
-    - ``{"cmd": "disasm", "addr": "0x...", "count": N}`` -> ``disasm`` or ``insns``
+    - ``{"cmd": "disasm", "addr": "0x...", "count": N, "json": true, "include_text": false}``
+      -> ``disasm`` or ``insns`` (with optional ``parsed_operands``)
     - ``{"cmd": "bytes", "addr": "0x...", "len": N}``, ``comment``, ``rename``, ``quit``
 """
 
@@ -47,7 +51,17 @@ _HEX_TOKEN_RE = re.compile(r"^(?:0x)?[0-9A-Fa-f]+h?$")
 _MEM_BRACKET_RE = re.compile(r"\[.*\]")
 _IMM_VALUE_RE = re.compile(r"0x[0-9A-Fa-f]+")
 _ACTIVE_BACKENDS: weakref.WeakSet[GenericBackend] = weakref.WeakSet()
-_DEFAULT_SERVE_ARGS = ("--serve",)
+_DEFAULT_SERVE_ARGS = ("--serve", "--analysis-only")
+_SNAPSHOT_XREF_KIND_MAP: dict[str, XrefType] = {
+    "call": XrefType.CALL,
+    "tailcall": XrefType.CALL,
+    "jump": XrefType.JUMP,
+    "jump_indirect": XrefType.JUMP,
+    "addr_taken": XrefType.DATA_OFFSET,
+    "data_offset": XrefType.DATA_OFFSET,
+    "data_write": XrefType.DATA_WRITE,
+    "data_read": XrefType.DATA_READ,
+}
 
 
 def _cleanup_all_backends() -> None:
@@ -98,7 +112,7 @@ def _resolve_backend_binary(explicit: str | None = None) -> str | None:
 
 
 def _resolve_serve_args(explicit: tuple[str, ...] | None = None) -> tuple[str, ...]:
-    if explicit:
+    if explicit is not None:
         return tuple(explicit)
     env_args = os.environ.get("XREFER_GENERIC_ARGS", "").strip()
     if env_args:
@@ -251,10 +265,105 @@ def _parse_operand(tok: str, insn_va: int | None = None, insn_size: int | None =
         except ValueError:
             pass
     if tok.isdigit() or (tok.startswith("-") and tok[1:].isdigit()):
-        return Operand(OperandType.IMMEDIATE, tok, Address(int(tok, 10)))
+        imm_val = int(tok, 10)
+        return Operand(OperandType.IMMEDIATE, tok, Address(imm_val) if imm_val >= 0 else None)
     if len(tok) <= 6 and tok.isalnum():
         return Operand(OperandType.REGISTER, tok, None)
     return Operand(OperandType.OTHER, tok, None)
+
+
+def _format_parsed_mem_text(op: dict[str, Any]) -> str:
+    """Synthesize display text for a structured memory operand dict."""
+    parts: list[str] = []
+    base = op.get("base")
+    if base:
+        parts.append(str(base))
+    index = op.get("index")
+    if index:
+        scale = op.get("scale")
+        if scale is not None and int(scale) != 1:
+            parts.append(f"{index}*{int(scale)}")
+        else:
+            parts.append(str(index))
+
+    expr = "+".join(parts)
+    offset = _parse_hex(op.get("offset"))
+    if offset is not None:
+        if expr:
+            if offset > 0:
+                expr = f"{expr}+0x{offset:x}"
+            elif offset < 0:
+                expr = f"{expr}-0x{-offset:x}"
+        else:
+            expr = f"0x{offset:x}" if offset >= 0 else f"-0x{-offset:x}"
+    if not expr:
+        expr = "0x0"
+
+    segment = op.get("segment")
+    return f"{segment}:[{expr}]" if segment else f"[{expr}]"
+
+
+def _format_parsed_operand_text(op: dict[str, Any], kind: str) -> str:
+    """Synthesize fallback display text for a structured parsed_operands item."""
+    if kind == "reg":
+        return str(op.get("reg") or "")
+    if kind == "imm":
+        if op.get("hex") is not None:
+            return str(op["hex"])
+        val = op.get("value")
+        if isinstance(val, int):
+            return f"0x{val:x}" if val >= 0 else f"-0x{-val:x}"
+        return str(val or "")
+    if kind == "addr":
+        if op.get("target") is not None:
+            return str(op["target"])
+        if op.get("hex") is not None:
+            return str(op["hex"])
+        val = op.get("value")
+        if isinstance(val, int):
+            return f"0x{val:x}" if val >= 0 else f"-0x{-val:x}"
+        return str(val or "")
+    if kind == "mem":
+        return _format_parsed_mem_text(op)
+    return str(op.get("text") or op.get("reg") or op.get("hex") or op.get("value") or "")
+
+
+def _resolve_parsed_mem_value(op: dict[str, Any], insn_va: int | None, insn_size: int | None) -> Address | None:
+    """Resolve PC-relative or direct absolute memory target from a structured operand."""
+    base = op.get("base")
+    base_l = str(base).lower() if base is not None else None
+    index = op.get("index")
+    segment = op.get("segment")
+    offset = _parse_hex(op.get("offset"))
+    if offset is None:
+        return None
+    if base_l in ("rip", "eip", "pc") and index is None and segment is None:
+        # Assumes x86/x64 PC-relative displacement semantics (target = next_insn + offset).
+        if insn_va is not None and insn_size is not None and insn_size > 0:
+            target = insn_va + insn_size + offset
+            return Address(target) if target >= 0 else None
+        return None
+    if base is None and index is None and segment is None and offset > 0:
+        return Address(offset)
+    return None
+
+
+def _convert_parsed_operand(op: dict[str, Any], text: str, insn_va: int | None, insn_size: int | None) -> Operand:
+    """Convert a structured parsed_operands entry into a unified Operand."""
+    kind = str(op.get("kind") or "").lower()
+    if kind == "reg":
+        return Operand(OperandType.REGISTER, text, None)
+    if kind == "imm":
+        raw_val = op.get("value") if op.get("value") is not None else op.get("hex")
+        val = _parse_hex(raw_val)
+        return Operand(OperandType.IMMEDIATE, text, Address(val) if val is not None and val >= 0 else None)
+    if kind == "addr":
+        raw_tgt = op.get("target") if op.get("target") is not None else (op.get("value") if op.get("value") is not None else op.get("hex"))
+        tgt = _parse_hex(raw_tgt)
+        return Operand(OperandType.IMMEDIATE, text, Address(tgt) if tgt is not None and tgt >= 0 else None)
+    if kind == "mem":
+        return Operand(OperandType.MEMORY, text, _resolve_parsed_mem_value(op, insn_va, insn_size))
+    return Operand(OperandType.OTHER, text, None)
 
 
 def _normalize_blocks(raw_blocks: Any) -> list[BasicBlock] | None:
@@ -284,10 +393,13 @@ class GenericFunction(Function):
         self._name = str(raw.get("name") or f"sub_{self._start.value:x}")
         self._display_name = str(raw.get("display_name") or self._name)
         self._origin = str(raw.get("origin") or "?")
-        self._name_source = str(raw.get("name_source") or "")
+        self._name_source = str(raw.get("name_source") or "").lower()
         self._size = int(raw.get("size") or 0)
         self._chunk_ranges = self._parse_chunk_ranges(raw.get("chunk_ranges"))
-        self._cached_blocks: list[BasicBlock] | None = _normalize_blocks(raw.get("basic_blocks") or raw.get("blocks_list"))
+        raw_blocks = raw.get("basic_blocks") or raw.get("blocks_list")
+        if raw_blocks is None and isinstance(raw.get("blocks"), list):
+            raw_blocks = raw.get("blocks")
+        self._cached_blocks: list[BasicBlock] | None = _normalize_blocks(raw_blocks)
 
     @staticmethod
     def _parse_chunk_ranges(raw_chunks: Any) -> list[tuple[int, int]] | None:
@@ -334,7 +446,7 @@ class GenericFunction(Function):
 
     @property
     def has_default_name(self) -> bool:
-        if self._name_source in ("auto", "default", "dummy", "generated"):
+        if self._name_source in ("auto", "default", "dummy", "generated", "heuristic"):
             return True
         if self._name_source in ("symbol", "user", "pdb", "dwarf", "fid", "import", "export"):
             return False
@@ -495,6 +607,7 @@ class GenericBackend(BackEnd):
                 "Generic backend requires an analyzer executable via --backend-bin "
                 "or XREFER_GENERIC_BIN / XREFER_BACKEND_BIN"
             )
+        self._serve_args_explicit = serve_args is not None or bool(os.environ.get("XREFER_GENERIC_ARGS", "").strip())
         self._serve_args = _resolve_serve_args(serve_args)
         self._disasm_mode = _resolve_xref_mode(disasm_mode)
         self._reset_state()
@@ -560,15 +673,19 @@ class GenericBackend(BackEnd):
 
             def _writer() -> None:
                 chunk: list[str] = []
-                for c in cmds:
-                    chunk.append(json.dumps(c) + "\n")
-                    if len(chunk) >= 512:
+                try:
+                    for c in cmds:
+                        chunk.append(json.dumps(c) + "\n")
+                        if len(chunk) >= 512:
+                            proc.stdin.write("".join(chunk))
+                            proc.stdin.flush()
+                            chunk.clear()
+                    if chunk:
                         proc.stdin.write("".join(chunk))
                         proc.stdin.flush()
-                        chunk.clear()
-                if chunk:
-                    proc.stdin.write("".join(chunk))
-                    proc.stdin.flush()
+                except (OSError, ValueError):
+                    # Child exited or stdin closed before draining (e.g., unsupported flag fallback).
+                    pass
 
             wt = threading.Thread(target=_writer, daemon=True)
             wt.start()
@@ -609,24 +726,42 @@ class GenericBackend(BackEnd):
 
     def _initialize(self) -> None:
         t0 = time.perf_counter()
-        # Request imports/strings inside the single --serve startup batch so we
-        # do not spawn two extra analyzer subprocesses (paying binary load /
-        # unpacking 3x) when --serve already supports them. Fall back to CLI
-        # subcommands only if --serve omits either payload.
-        replies = self._rpc_batch([
+        # Request snapshot/exports/imports/strings inside the single --serve
+        # startup batch so we do not spawn extra subprocesses or query xrefs
+        # per target when the analyzer supports snapshot. Automatically fall
+        # back from --analysis-only to --serve and from snapshot to list+xrefs
+        # for older tools.
+        startup_cmds = [
             {"cmd": "info"},
-            {"cmd": "list"},
+            {"cmd": "snapshot", "include_blocks": True, "include_insn_xrefs": True},
             {"cmd": "exports"},
             {"cmd": "imports"},
             {"cmd": "strings", "min_len": 1},
-        ])
-        self._info = replies[0]
-        raw_funcs = replies[1].get("functions", [])
-        raw_exports = replies[2].get("exports", [])
-        t_serve = time.perf_counter() - t0
+        ]
+        try:
+            replies = self._rpc_batch(startup_cmds)
+        except BackendError:
+            if not self._serve_args_explicit and "--analysis-only" in self._serve_args:
+                self.close()
+                self._serve_args = ("--serve",)
+                replies = self._rpc_batch(startup_cmds)
+            else:
+                raise
 
+        self._info = replies[0]
+        snap_resp = replies[1]
+        raw_exports = replies[2].get("exports", [])
         imports_reply = replies[3]
         strings_reply = replies[4]
+
+        snapshot_ok = bool(snap_resp.get("ok")) and isinstance(snap_resp.get("functions"), list)
+        if snapshot_ok:
+            raw_funcs = snap_resp["functions"]
+        else:
+            list_resp = self._rpc({"cmd": "list"})
+            raw_funcs = list_resp.get("functions", [])
+        t_serve = time.perf_counter() - t0
+
         fallback_procs: list[tuple[str, subprocess.Popen[str]]] = []
 
         if imports_reply.get("ok") and isinstance(imports_reply.get("imports"), list):
@@ -646,10 +781,6 @@ class GenericBackend(BackEnd):
                     self._raw_imports = cli_list
                 elif kind == "strings":
                     self._raw_strings = cli_list
-
-        t_init = time.perf_counter() - t0
-        self.timings["serve_startup_s"] = t_serve
-        self.timings["total_init_s"] = t_init
 
         raw_sections = self._info.get("sections", [])
         self._sections = [GenericSection(s) for s in raw_sections]
@@ -693,6 +824,56 @@ class GenericBackend(BackEnd):
                 if imp_va is not None:
                     self._addr_to_name.setdefault(imp_va, name)
                     self._name_to_addr.setdefault(name, imp_va)
+
+        if snapshot_ok and isinstance(snap_resp.get("insn_xrefs"), list):
+            t_xr0 = time.perf_counter()
+            self._ingest_snapshot_xrefs(snap_resp["insn_xrefs"])
+            self._prepopulate_empty_xrefs()
+            self._xrefs_loaded = True
+            self.timings["snapshot_xrefs_s"] = time.perf_counter() - t_xr0
+            self.timings["bulk_xref_queries"] = 0.0
+            self.timings["bulk_xrefs_s"] = 0.0
+
+        t_init = time.perf_counter() - t0
+        self.timings["serve_startup_s"] = t_serve
+        self.timings["total_init_s"] = t_init
+
+    def _prepopulate_empty_xrefs(self) -> None:
+        """Seed empty xref lists for known entities to avoid per-item fallback RPCs."""
+        for va in self._func_addrs:
+            self._xrefs_to.setdefault(va, [])
+        for imp in self._raw_imports:
+            slot_va = _parse_nonzero_hex(imp.get("slot_addr") or imp.get("slot_va"))
+            addr_va = _parse_nonzero_hex(imp.get("addr") or imp.get("va"))
+            if slot_va is not None:
+                self._xrefs_to.setdefault(slot_va, [])
+            if addr_va is not None:
+                self._xrefs_to.setdefault(addr_va, [])
+        for st in self._raw_strings:
+            st_va = _parse_hex(st.get("va") or st.get("addr"))
+            if st_va is not None:
+                self._xrefs_to.setdefault(st_va, [])
+
+    def _ingest_snapshot_xrefs(self, raw_xrefs: list[dict[str, Any]]) -> None:
+        """Ingest bulk instruction cross-reference edges from a snapshot response."""
+        edge_seen = self._edge_seen
+        for entry in raw_xrefs:
+            if not isinstance(entry, dict):
+                continue
+            from_va = _parse_hex(entry.get("from_insn") or entry.get("insn_addr") or entry.get("va"))
+            to_va = _parse_hex(entry.get("to") or entry.get("target_addr") or entry.get("target"))
+            if from_va is None or to_va is None or from_va < 0 or to_va < 0:
+                continue
+            kind = str(entry.get("kind") or "data_read").lower()
+            xtype = _SNAPSHOT_XREF_KIND_MAP.get(kind, XrefType.DATA_READ)
+            edge_key = (from_va, to_va, xtype)
+            if edge_key in edge_seen:
+                continue
+            edge_seen.add(edge_key)
+            xref = GenericXref(Address(from_va), Address(to_va), xtype)
+            self._xrefs_to.setdefault(to_va, []).append(xref)
+            self._xrefs_from.setdefault(from_va, []).append(xref)
+        self._xrefs_from_sorted_len = -1
 
     def _ensure_xrefs_loaded(self) -> None:
         if self._xrefs_loaded:
@@ -807,8 +988,28 @@ class GenericBackend(BackEnd):
                         insn_size = next_va - va
                 mnem = str(row.get("mnemonic") or "")
                 op_raw = str(row.get("operands") or "")
-                ops = tuple(_parse_operand(tok, insn_va=va, insn_size=insn_size) for tok in _split_top_level_operands(op_raw))
-                parsed.append(Instruction(Address(va), mnem, ops, f"{mnem} {op_raw}".strip()))
+                raw_parsed_ops = row.get("parsed_operands")
+                if isinstance(raw_parsed_ops, list) and len(raw_parsed_ops) > 0:
+                    split_texts = _split_top_level_operands(op_raw)
+                    use_split = len(split_texts) == len(raw_parsed_ops)
+                    conv_ops: list[Operand] = []
+                    for op_idx, op_entry in enumerate(raw_parsed_ops):
+                        if not isinstance(op_entry, dict):
+                            if use_split:
+                                conv_ops.append(_parse_operand(split_texts[op_idx], insn_va=va, insn_size=insn_size))
+                            continue
+                        kind = str(op_entry.get("kind") or "").lower()
+                        op_text = split_texts[op_idx] if use_split else _format_parsed_operand_text(op_entry, kind)
+                        conv_ops.append(_convert_parsed_operand(op_entry, op_text, insn_va=va, insn_size=insn_size))
+                    ops = tuple(conv_ops)
+                else:
+                    ops = tuple(_parse_operand(tok, insn_va=va, insn_size=insn_size) for tok in _split_top_level_operands(op_raw))
+                inst_text = (
+                    f"{mnem} {op_raw}".strip()
+                    if op_raw
+                    else (f"{mnem} {', '.join(op.text for op in ops)}".strip() if ops else mnem)
+                )
+                parsed.append(Instruction(Address(va), mnem, ops, inst_text))
             return parsed
 
         text_rows: list[tuple[int, int | None, str, str]] = []
@@ -858,6 +1059,8 @@ class GenericBackend(BackEnd):
                     "cmd": "disasm",
                     "addr": f"0x{va:x}",
                     "count": max(64, min(65536, self._functions[va]._size or 256)),
+                    "json": True,
+                    "include_text": False,
                 }
                 for va in pending
             ]
@@ -874,7 +1077,7 @@ class GenericBackend(BackEnd):
             return self._func_insn_addrs.get(func_va, [])
         fn = self._functions.get(func_va)
         cnt = max(64, min(65536, fn._size if fn and fn._size > 0 else 512))
-        resp = self._rpc({"cmd": "disasm", "addr": f"0x{func_va:x}", "count": cnt})
+        resp = self._rpc({"cmd": "disasm", "addr": f"0x{func_va:x}", "count": cnt, "json": True, "include_text": False})
         if resp.get("ok"):
             return self._parse_disasm_reply(func_va, resp)
         self._disasm_loaded_funcs.add(func_va)
@@ -931,7 +1134,9 @@ class GenericBackend(BackEnd):
     def close(self) -> None:
         proc = self._proc
         self._proc = None
-        if proc is not None and proc.poll() is None:
+        if proc is None:
+            return
+        if proc.poll() is None:
             try:
                 if proc.stdin:
                     proc.stdin.write('{"cmd":"quit"}\n')
@@ -940,6 +1145,12 @@ class GenericBackend(BackEnd):
             except Exception:
                 proc.kill()
                 proc.wait()
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
     def __del__(self):
         try:
@@ -953,11 +1164,13 @@ class GenericBackend(BackEnd):
             "_path": self._path,
             "_backend_bin": self._backend_bin,
             "_serve_args": self._serve_args,
+            "_serve_args_explicit": self._serve_args_explicit,
             "_disasm_mode": self._disasm_mode,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
+        self._serve_args_explicit = bool(getattr(self, "_serve_args_explicit", False))
         self._reset_state()
 
     @property
@@ -1148,21 +1361,23 @@ class GenericBackend(BackEnd):
                 if start_addr <= addr < end_addr
             )
         if self._all_disasm_loaded:
-            lo = bisect_right(self._all_insn_addrs_sorted, s_val - 1)
+            lo = bisect_right(self._all_insn_addrs_sorted, start_addr - 1)
             out: list[Address] = []
-            while lo < len(self._all_insn_addrs_sorted) and self._all_insn_addrs_sorted[lo] < e_val:
+            while lo < len(self._all_insn_addrs_sorted) and self._all_insn_addrs_sorted[lo] < end_addr:
                 out.append(Address(self._all_insn_addrs_sorted[lo]))
                 lo += 1
             return iter(out)
 
-        cnt = max(16, min(4096, e_val - s_val))
-        resp = self._rpc({"cmd": "disasm", "addr": f"0x{s_val:x}", "count": cnt})
+        if end_addr <= start_addr:
+            return iter(())
+        cnt = max(16, min(4096, end_addr - start_addr))
+        resp = self._rpc({"cmd": "disasm", "addr": f"0x{start_addr:x}", "count": cnt, "json": True, "include_text": False})
         if not resp.get("ok"):
             return iter(())
         out_addrs: list[Address] = []
         for inst in self._parse_disasm_insns(resp):
             va = inst.address.value
-            if s_val <= va < e_val:
+            if start_addr <= va < end_addr:
                 self._insns_by_addr[va] = inst
                 out_addrs.append(inst.address)
         return iter(out_addrs)
@@ -1225,7 +1440,7 @@ class GenericBackend(BackEnd):
             self._ensure_func_disasm(fn.start.value)
             if va in self._insns_by_addr:
                 return self._insns_by_addr[va]
-        resp = self._rpc({"cmd": "disasm", "addr": f"0x{va:x}", "count": 4})
+        resp = self._rpc({"cmd": "disasm", "addr": f"0x{va:x}", "count": 4, "json": True, "include_text": False})
         if resp.get("ok"):
             for inst in self._parse_disasm_insns(resp):
                 if inst.address.value == va:
