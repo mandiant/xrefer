@@ -16,7 +16,7 @@ Stdio JSONL protocol (``<bin> --serve <binary>``):
       ``{U, L, T}``, ``size``, optional ``name_source``, ``chunk_ranges``,
       ``basic_blocks``)
     - ``{"cmd": "exports"}`` / ``{"cmd": "imports"}`` / ``{"cmd": "strings"}``
-    - ``{"cmd": "xrefs", "addr": "0x..."}`` -> ``callers``, ``data_reads``,
+    - ``{"cmd": "xrefs", "addr": "0x...", "fallback": false}`` -> ``callers``, ``data_reads``,
       ``data_writes``, ``addr_taken`` (plus optional ``target_addr`` / ``plt_stub``)
     - ``{"cmd": "disasm", "addr": "0x...", "count": N}`` -> ``disasm`` or ``insns``
     - ``{"cmd": "bytes", "addr": "0x...", "len": N}``, ``comment``, ``rename``, ``quit``
@@ -720,7 +720,7 @@ class GenericBackend(BackEnd):
             if xref_cnt is None or int(xref_cnt) > 0:
                 _add(st.get("va") or st.get("addr"))
 
-        cmds = [{"cmd": "xrefs", "addr": t} for t in targets]
+        cmds = [{"cmd": "xrefs", "addr": t, "fallback": False} for t in targets]
         replies = self._rpc_batch(cmds)
         for t_hex, resp in zip(targets, replies, strict=False):
             if resp.get("ok"):
@@ -1061,7 +1061,7 @@ class GenericBackend(BackEnd):
         self._ensure_xrefs_loaded()
         va = int(address)
         if va not in self._xrefs_to:
-            resp = self._rpc({"cmd": "xrefs", "addr": f"0x{va:x}"})
+            resp = self._rpc({"cmd": "xrefs", "addr": f"0x{va:x}", "fallback": False})
             if resp.get("ok"):
                 self._ingest_xref_reply(va, resp)
             self._xrefs_to.setdefault(va, [])

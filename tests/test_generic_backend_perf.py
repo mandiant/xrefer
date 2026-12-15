@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import stat
 
@@ -301,3 +302,84 @@ def test_generate_simple_call_paths_dedups_preds_and_matches_allowed_set() -> No
     )
     assert sorted(paths_full) == [[1, 2, 4], [1, 3, 4]]
     assert sorted(paths_pruned) == [[1, 2, 4], [1, 3, 4]]
+
+
+def test_xrefs_requests_disable_immediate_scan_fallback(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify both bulk and cache-miss xrefs RPCs set fallback=False."""
+    tool = tmp_path / "fallback_probe_tool.py"
+    xref_log = tmp_path / "xref_requests.jsonl"
+    tool.write_text(
+        f"""#!/usr/bin/env python3
+import json
+import sys
+
+if "--serve" in sys.argv[1:]:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        cmd = json.loads(line)
+        op = cmd.get("cmd")
+        if op == "quit":
+            print(json.dumps({{"ok": True}}), flush=True)
+            break
+        if op == "info":
+            print(json.dumps({{
+                "ok": True,
+                "format": "PE",
+                "arch_name": "x86-64",
+                "bits": 64,
+                "image_base": "0x400000",
+                "file_size": 4096,
+                "sections": [],
+            }}), flush=True)
+        elif op == "list":
+            print(json.dumps({{
+                "ok": True,
+                "functions": [{{"addr": "0x401000", "name": "entry", "origin": "U", "size": 16}}],
+            }}), flush=True)
+        elif op == "exports":
+            print(json.dumps({{"ok": True, "exports": []}}), flush=True)
+        elif op == "imports":
+            print(json.dumps({{
+                "ok": True,
+                "imports": [{{"addr": "0x403000", "slot_addr": "0x403000", "library": "kernel32.dll", "name": "ExitProcess"}}],
+            }}), flush=True)
+        elif op == "strings":
+            print(json.dumps({{
+                "ok": True,
+                "strings": [{{"va": "0x402000", "value": "hi", "encoding": "utf8", "xref_count": 1}}],
+            }}), flush=True)
+        elif op == "xrefs":
+            with open({str(xref_log)!r}, "a", encoding="utf-8") as log_file:
+                log_file.write(json.dumps(cmd) + "\\n")
+            if cmd.get("fallback") is not False:
+                raise AssertionError(f"Expected fallback=False, got {{cmd!r}}")
+            print(json.dumps({{"ok": True, "callers": [], "data_reads": [], "data_writes": [], "addr_taken": []}}), flush=True)
+        else:
+            print(json.dumps({{"ok": False}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    tool.chmod(tool.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    sample = tmp_path / "sample.exe"
+    sample.write_bytes(b"MZ" + b"\x00" * 0x200)
+
+    generic_backend = backend.GenericBackend(
+        binary_path=str(sample),
+        backend_bin=str(tool),
+        disasm_mode="xref_sites",
+    )
+    try:
+        assert list(generic_backend.get_xrefs_to(base.Address(0x403000))) == []
+        # Unindexed address triggers a lazy cache-miss _rpc("xrefs") call.
+        assert list(generic_backend.get_xrefs_to(base.Address(0x409999))) == []
+    finally:
+        generic_backend.close()
+
+    recorded = [json.loads(line) for line in xref_log.read_text(encoding="utf-8").splitlines()]
+    addrs = {row["addr"].lower() for row in recorded}
+    assert {"0x401000", "0x403000", "0x402000", "0x409999"} <= addrs
+    assert all(row.get("fallback") is False for row in recorded)
