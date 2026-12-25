@@ -1609,10 +1609,9 @@ class XReferView(idaapi.simplecustviewer_t):
         total_artifacts = len(self.xrefer_obj.entities)
         total_artifact_funcs = len(func_artifacts)
 
-        if self.xrefer_obj.settings['enable_exclusions']:
-            total_flagged_artifacts = len(interesting_indices - self.xrefer_obj.excluded_entities)
-        else:
-            total_flagged_artifacts = len(interesting_indices)
+        total_flagged_artifacts = sum(
+            1 for idx in interesting_indices if not self.xrefer_obj.is_entity_excluded(idx)
+        )
 
         # Draw main header with consistent indentation
         header_indent = "    "
@@ -3785,6 +3784,8 @@ class XReferView(idaapi.simplecustviewer_t):
         func_name_len: int = len(func_name)
 
         for _type in 'libs', 'imports', 'strings', 'capa':
+            if _type == 'libs' and self.xrefer_obj.should_exclude_non_lang_libs():
+                continue
             for e_index in direct_xref_entities[_type]:
                 entity: Tuple[str, str, int] = self.xrefer_obj.entities[e_index]
                 table_name: str = self.xrefer_obj.table_names[entity[2]]

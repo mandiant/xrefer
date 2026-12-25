@@ -248,6 +248,42 @@ class XRefer:
                         
         return affected_funcs
 
+    def should_exclude_non_lang_libs(self) -> bool:
+        """
+        Check whether non-language specific (default) library functions should be excluded.
+
+        Only applies when the binary is analyzed with the default fallback analyzer
+        (lang_default), preserving language-specific library references (e.g., Rust crates).
+
+        Returns:
+            bool: True if non-language library functions should be excluded.
+        """
+        return (
+            bool(self.settings.get("exclude_lib_functions", False))
+            and self.lang is not None
+            and getattr(self.lang, "id", None) == "lang_default"
+        )
+
+    def is_entity_excluded(self, entity_index: int) -> bool:
+        """
+        Check whether a given entity index is excluded by user exclusions or
+        the non-language library function exclusion setting.
+
+        Args:
+            entity_index (int): Index into self.entities.
+
+        Returns:
+            bool: True if the entity should be excluded from display/analysis.
+        """
+        if self.settings.get("enable_exclusions", True) and entity_index in self.excluded_entities:
+            return True
+        if self.should_exclude_non_lang_libs():
+            if 0 <= entity_index < len(self.entities):
+                entity = self.entities[entity_index]
+                if len(entity) >= 3 and entity[2] == 1:
+                    return True
+        return False
+
     def reload_settings(self):
         self.settings = self.settings_manager.load_settings()
         self.exclusions = self.settings_manager.load_exclusions()
@@ -939,9 +975,8 @@ class XRefer:
         # Filter out excluded artifacts and those with >2 xrefs
         filtered_indices = set()
         for idx in interesting_indices:
-            if self.settings['enable_exclusions']:
-                if idx in self.excluded_entities:
-                    continue
+            if self.is_entity_excluded(idx):
+                continue
             # Check xref count before adding
             if idx not in self.entity_xrefs:
                 self.populate_entity_xrefs(idx)
@@ -1231,6 +1266,8 @@ class XRefer:
             
             # Check each xref type for non-excluded artifacts
             for xref_type in ('libs', 'imports', 'strings', 'capa'):
+                if xref_type == 'libs' and self.should_exclude_non_lang_libs():
+                    continue
                 entities = direct_xrefs[xref_type]
                 # If any entity is not excluded, include this function
                 if any(entity not in self.excluded_entities for entity in entities):
@@ -1262,6 +1299,8 @@ class XRefer:
                     
                     # Get entity indices for each type of xref
                     for xref_type in ('libs', 'imports', 'strings', 'capa'):
+                        if xref_type == 'libs' and self.should_exclude_non_lang_libs():
+                            continue
                         entities = direct_xrefs[xref_type]
                         # Add non-excluded entities
                         entities_to_cluster.update(e for e in entities 
@@ -1429,14 +1468,19 @@ class XRefer:
         str_ea = self.global_xrefs[func_ea][self.DIRECT_XREFS]['strings_ea']
         capa_ea = self.global_xrefs[func_ea][self.DIRECT_XREFS]['capa_ea']
 
-        # if enabled, compute counts excluding excluded entities
-        if self.settings["enable_exclusions"]:
+        # Compute counts excluding excluded entities and non-language library functions
+        if self.should_exclude_non_lang_libs():
+            lib_refs_count = 0
+        elif self.settings.get("enable_exclusions", True):
             lib_refs_count = len(lib_ea.keys() - self.excluded_entities)
+        else:
+            lib_refs_count = len(lib_ea)
+
+        if self.settings.get("enable_exclusions", True):
             imp_refs_count = len(imp_ea.keys() - self.excluded_entities)
             str_refs_count = len(str_ea.keys() - self.excluded_entities)
             capa_refs_count = len(capa_ea.keys() - self.excluded_entities)
         else:
-            lib_refs_count = len(lib_ea)
             imp_refs_count = len(imp_ea)
             str_refs_count = len(str_ea)
             capa_refs_count = len(capa_ea)
@@ -1497,8 +1541,10 @@ class XRefer:
             self.sync_image_base(False)
             self.process_exclusions()
 
-            if self.settings['enable_exclusions']:
+            if self.settings.get('enable_exclusions', True):
                 self.clear_affected_function_tables()
+            if self.should_exclude_non_lang_libs():
+                self.clear_lib_function_tables()
 
             if not self.current_analysis_ep:
                 self.current_analysis_ep = self.lang.entry_point
@@ -2070,10 +2116,13 @@ class XRefer:
         Returns:
             List of library name strings
         """
+        if self.should_exclude_non_lang_libs():
+            return []
+
         libs = []
         try:
             for e_index in self.global_xrefs[func_ea][self.DIRECT_XREFS]['libs']:
-                if self.settings["enable_exclusions"] and e_index in self.excluded_entities:
+                if self.settings.get("enable_exclusions", True) and e_index in self.excluded_entities:
                     continue
                 libs.append(self.entities[e_index][1])  # entity[1] contains the lib name
         except KeyError:
@@ -2293,6 +2342,31 @@ class XRefer:
                 
         log(f"Cleared cache for {len(affected_funcs)} function tables")
 
+    def clear_lib_function_tables(self) -> None:
+        """
+        Clear cached function context tables for functions containing library references.
+        """
+        affected_funcs = set()
+        for func_ea, xrefs in self.global_xrefs.items():
+            direct_xrefs = xrefs[self.DIRECT_XREFS]
+            indirect_xrefs = xrefs[self.INDIRECT_XREFS]
+            if (
+                direct_xrefs['libs']
+                or direct_xrefs['libs_ea']
+                or indirect_xrefs['libs']
+                or indirect_xrefs['libs_ea']
+            ):
+                affected_funcs.add(func_ea)
+
+        if not affected_funcs:
+            return
+
+        for func_ea in affected_funcs:
+            if func_ea in self.table_data:
+                del self.table_data[func_ea]
+
+        log(f"Cleared cache for {len(affected_funcs)} library-affected function tables")
+
     def _populate_function_context_tables(self) -> None:
         """
         Populate the function context tables with data.
@@ -2370,9 +2444,8 @@ class XRefer:
         if xref_key in self.global_xrefs[func_ea][self.INDIRECT_XREFS]:
             xref_data = self.global_xrefs[func_ea][self.INDIRECT_XREFS][xref_key]
             for key, val in xref_data.items():
-                if self.settings["enable_exclusions"]:
-                    if key in self.excluded_entities:
-                        continue
+                if self.is_entity_excluded(key):
+                    continue
 
                 entity = self.entities[key]
                 if entity[2] in (2, 5):  # Import or API Trace
@@ -2404,9 +2477,8 @@ class XRefer:
             xref_data = self.global_xrefs[func_ea][self.DIRECT_XREFS][xref_key]
 
             for key, val in xref_data.items():
-                if self.settings["enable_exclusions"]:
-                    if key in self.excluded_entities:
-                        continue
+                if self.is_entity_excluded(key):
+                    continue
 
                 entity = self.entities[key]
                 if entity[2] in (2, 5):  # Import or API Trace

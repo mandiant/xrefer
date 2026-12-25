@@ -69,6 +69,7 @@ class XReferSettingsManager:
             "llm_model": "gemini-1.5-pro",
             "api_key": "",
             "enable_exclusions": True,
+            "exclude_lib_functions": False,
             "display_options": {
                 "auto_size_graphs": True,
                 "hide_llm_disclaimer": False,
@@ -871,6 +872,14 @@ class XReferSettingsDialog(QDialog):
         self.enable_exclusion_checkbox.setToolTip("Enable/disable exclusions filtering of results")
         self.enable_exclusion_checkbox.setChecked(self.settings["enable_exclusions"])
         layout.addWidget(self.enable_exclusion_checkbox)
+
+        # Exclude non-language specific library functions checkbox
+        self.exclude_lib_functions_checkbox = QCheckBox("Exclude non-language specific library functions")
+        self.exclude_lib_functions_checkbox.setToolTip(
+            "Exclude IDA-identified library functions (FUNC_LIB) during default (non-language specific) analysis"
+        )
+        self.exclude_lib_functions_checkbox.setChecked(self.settings.get("exclude_lib_functions", False))
+        layout.addWidget(self.exclude_lib_functions_checkbox)
         
         # Path selection
         path_layout = QGridLayout()
@@ -988,6 +997,10 @@ class XReferSettingsDialog(QDialog):
         exclusions_was_enabled = self.settings.get("enable_exclusions", True)
         exclusions_now_enabled = self.enable_exclusion_checkbox.isChecked()
         exclusions_state_changed = exclusions_was_enabled != exclusions_now_enabled
+
+        exclude_libs_was_enabled = self.settings.get("exclude_lib_functions", False)
+        exclude_libs_now_enabled = self.exclude_lib_functions_checkbox.isChecked()
+        exclude_libs_state_changed = exclude_libs_was_enabled != exclude_libs_now_enabled
         
         settings = {
             "llm_lookups": self.llm_checkbox.isChecked(),
@@ -996,7 +1009,8 @@ class XReferSettingsDialog(QDialog):
             "llm_origin": self.llm_origin_combo.currentText(),
             "llm_model": self.llm_model_combo.currentText(),
             "api_key": self.api_key_edit.text(),
-            "enable_exclusions": self.enable_exclusion_checkbox.isChecked(),
+            "enable_exclusions": exclusions_now_enabled,
+            "exclude_lib_functions": exclude_libs_now_enabled,
             # Add display options
             "display_options": {
                 "auto_size_graphs": self.auto_size_graphs.isChecked(),
@@ -1036,11 +1050,21 @@ class XReferSettingsDialog(QDialog):
         # Import here instead of at the top to avoid a partial import
         from xrefer.plugin import plugin_instance
         if plugin_instance and plugin_instance.xrefer_view:
-            plugin_instance.xrefer_view.xrefer_obj.reload_settings()
-            
-            # Repopulate tables if either exclusions changed or exclusions state changed
-            if exclusions_changed or exclusions_state_changed:
-                plugin_instance.xrefer_view.xrefer_obj.clear_affected_function_tables()
+            xrefer_obj = plugin_instance.xrefer_view.xrefer_obj
+            needs_table_refresh = exclusions_changed or exclusions_state_changed or exclude_libs_state_changed
+
+            # Clear tables affected by previous exclusions before reload mutates excluded_entities
+            if needs_table_refresh:
+                xrefer_obj.clear_affected_function_tables()
+
+            xrefer_obj.reload_settings()
+
+            # Repopulate tables if exclusions, exclusions state, or library exclusion setting changed
+            if needs_table_refresh:
+                xrefer_obj.clear_affected_function_tables()
+                if exclude_libs_state_changed:
+                    xrefer_obj.clear_lib_function_tables()
+                    plugin_instance.xrefer_view.tooltip_cache.clear()
                 plugin_instance.xrefer_view.update(True)
 
         self.accept()
