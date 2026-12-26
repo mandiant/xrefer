@@ -49,12 +49,12 @@ class LangDefault(LanguageBase):
          - function_address: The address of the library function in the binary.
          - function_name: The name of the library function (imported or recognized by IDA).
          - 1: The category number as per the discussed format.
-         - 'lib': The fallback category to be used if LLM-based categorization is not applied.
+         - 'uncategorized': The fallback category to be used if LLM-based categorization is not applied.
         """
         for func_ea in idautils.Functions():
             func_flags = idc.get_func_flags(func_ea)
             if func_flags != -1 and (func_flags & idc.FUNC_LIB) != 0:
                 func_name = idc.get_func_name(func_ea)
-                # Store the lib ref: address, lib_name, category=1, fallback_category='lib'
+                # Store the lib ref: address, lib_name, category=1, fallback_category='uncategorized'
                 self.lib_refs.append((func_ea, func_name, 1, 'uncategorized'))
     
